@@ -1,0 +1,246 @@
+# MATSim Viz: visualizer of MATSim runs
+
+A map in the browser, based on the idea of Simunto Via. It shows vehicle movement from MATSim
+events, queues on links, speed and flow per link, and the iteration progress. It reads the
+standard output of a MATSim run. It also works with a run that is still in progress.
+
+## Quick start
+
+You need Python 3.9 or later, the package `pyproj`, and a browser with internet access.
+
+```bash
+pip install -r requirements.txt
+python matsim_viz.py <path>
+```
+
+`<path>` is a MATSim run output directory, or a directory that contains run output
+directories. You can give more than one path.
+
+1. Start the command. The page opens automatically: `http://127.0.0.1:8765/`.
+2. To stop the server, push Ctrl+C.
+
+### Try it with a public scenario
+
+You do not need your own model. The MATSim open scenarios have published run outputs. This
+example gets the 1 % run of the Open Berlin scenario (approximately 310 MB).
+
+Linux, macOS, Git Bash:
+
+```bash
+mkdir -p demo/berlin && cd demo/berlin
+B=https://svn.vsp.tu-berlin.de/repos/public-svn/matsim/scenarios/countries/de/berlin/berlin-v7.1/calibrated-1pct/output/berlin-v7.1-1pct
+for f in output_events.xml.gz output_network.xml.gz output_config.xml logfile.log scorestats.csv modestats.csv stopwatch.csv; do curl -O "$B.$f"; done
+cd ../.. && python matsim_viz.py demo
+```
+
+Windows PowerShell:
+
+```powershell
+mkdir demo\berlin; cd demo\berlin
+$B = "https://svn.vsp.tu-berlin.de/repos/public-svn/matsim/scenarios/countries/de/berlin/berlin-v7.1/calibrated-1pct/output/berlin-v7.1-1pct"
+"output_events.xml.gz","output_network.xml.gz","output_config.xml","logfile.log","scorestats.csv","modestats.csv","stopwatch.csv" | ForEach-Object { curl.exe -O "$B.$_" }
+cd ..\..; python matsim_viz.py demo
+```
+
+Only the events file and the network file are necessary. The other files supply the "Run
+progress" panel. The first opening parses the events (approximately one minute for this run).
+
+The Open Berlin scenario comes from the VSP group of Technische Universität Berlin. Its input
+and output files have the license CC BY 4.0: see <https://github.com/matsim-scenarios/matsim-berlin>.
+The visualizer was also tested with the published outputs of the Kelheim scenario and of the
+Sioux Falls scenario. For Sioux Falls, start the server with `--crs EPSG:26914`.
+
+## Scenario list and main menu
+
+Each run output directory that the server finds is one scenario. The server searches each
+given path to a depth of 5 directories. It also finds the runs that start later.
+
+- **Main menu.** With more than one scenario, the page opens the main menu. Each card shows
+  the state of the run ("Running", "Completed", "Stopped", "No log") and the iteration. It
+  also shows the sample size, the number of events files and the time of the last log line.
+  The most recent work is first. The filter field searches in the scenario paths (the `/` key puts the cursor
+  in the field). Click a card to open the map.
+- **Map page.** The "Scenario" list changes the scenario. The button on the left of the title
+  goes back to the main menu.
+- With one scenario, the page opens the map directly.
+
+The server loads the network of a scenario when you open the scenario the first time. A
+network with some hundred thousand links takes 5 to 15 seconds. Runs with an equal network
+file share one loaded network.
+
+## What the server reads
+
+| File | Use |
+|---|---|
+| `output_events.xml.gz`, `ITERS/it.N/N.events.xml.gz` | Vehicle movement. Necessary. |
+| `output_network.xml.gz` | Network. Necessary. For a run in progress, the server uses the input network. |
+| `output_config.xml` | Sample size, last iteration, coordinate system. |
+| `logfile.log` | State of the run, iteration, phase. |
+| `scorestats`, `modestats`, `stopwatch` (`.csv` or `.txt`) | Charts of the "Run progress" panel. |
+
+- A run id before the file name is permitted (`<runId>.output_events.xml.gz`). The published
+  outputs of the open scenarios have this form.
+- The files can be `.gz`, `.zst` or not compressed. For `.zst`, Python 3.14 or the package
+  `zstandard` is necessary (`pip install zstandard`).
+- The coordinate system comes from the network file or from the config. If these two files
+  do not give it, or give `Atlantis`, set `--crs`. `--crs` applies only to the runs that do
+  not give a coordinate system.
+
+## What is on the screen
+
+- **Map.** Each point is a vehicle: "Cars", "Public transport", "Trucks", "Other" (taxi and
+  other network modes). The check boxes in the legend hide a vehicle class. The number on
+  the right shows how many vehicles of this class are on the network now. Pale long straight
+  lines are PT-only links. If the transit routes use a PT pseudo-network, these lines connect
+  adjacent stops and are not roads. Buses on these links do not see road traffic.
+- **"Color shows"**: one layer at a time.
+  - *"Vehicles"*: the point color shows the vehicle class. The network has a neutral color.
+  - *"Speed"*: the link color shows the ratio of the average traversal speed to the free
+    speed ("Slow", "Heavy", "Congested"). The line width shows the flow.
+  - *"Flow"*: the link color shows the flow in veh/h in one direction. The visualizer scales
+    the sample to the full population with `qsim.flowCapacityFactor`.
+- **Time bar.** Play and pause (Space key), playback speed, timeline. The gray histogram
+  shows the number of vehicles on the network during the day.
+- **Click on a link**: length, free speed, capacity, lanes, and the daily profiles of flow
+  and speed. **Click on a vehicle**: ID, vehicle class, PT line and PT route, current link.
+- **"Run progress"** (on the right): the current iteration and phase, the simulation time
+  of the mobsim, and the estimated time to the end. It also shows charts of the plan scores,
+  the mode shares and the iteration duration. Under each chart, a table shows the same numbers.
+
+## Live mode
+
+The "Live" button is on automatically if the run log is recent. While the button is on, the
+page goes to a new events file when the mobsim starts to write it. The page follows the
+simulation time with a delay of a few seconds.
+
+The visualizer reads the file `N.events.xml.gz` while MATSim writes it. It decompresses the
+gzip stream from the position where it stopped before. The visualizer does not touch the run.
+The run has no information about the visualizer.
+
+This gives a limit for the standard start. The map moves only in the iterations where MATSim
+writes events (`controller.writeEventsInterval`). With `writeEventsInterval=40` and 40
+iterations, these are iterations 0 and 40. The "Run progress" panel always updates. It reads
+`logfile.log`, `stopwatch.csv`, `scorestats.csv` and `modestats.csv`. To get the map of each
+iteration, use the live module (next section).
+
+While the run is in progress, MATSim did not write `output_config.xml` and
+`output_network.xml.gz` yet. The visualizer finds the configuration from the `Command:` line
+in `logfile.log`. It finds the network from the configuration. If this fails, set them
+manually with `--config`, `--network` and `--crs`.
+
+## Live module: the map of each iteration
+
+The live module (`java`) writes the mobsim progress directly in the visualizer format,
+without an events file. With this module, the map is live in each iteration.
+
+Build the module one time. Use the same jar that the run uses:
+
+```powershell
+python build_live.py --matsim-jar <MATSim project jar> --jdk "C:\Program Files\Microsoft\jdk-21.0.10.7-hotspot"
+```
+
+To start the run:
+
+1. Use the class `matsimviz.RunMatsimLive` instead of `org.matsim.run.RunMatsim`.
+2. Add the built jar to the classpath.
+3. Give the same argument: `config.xml`.
+
+```powershell
+java -Xms4g -Xmx14g -cp "<MATSim project jar>;<repository>\java\matsim-viz-live.jar" matsimviz.RunMatsimLive scenarios\example\config.xml
+```
+
+`RunMatsimLive` does the same as the standard start (`new Controler(args).run()`) and adds
+one module. To add the module to your own runner, use this line:
+`controler.addOverridingModule(new matsimviz.LiveModule())`.
+
+How it works:
+
+- **Without a viewer, the module does nothing.** While the visualizer page is open, the server
+  updates the file `WATCH` in the recording directory every few seconds. Before each mobsim,
+  the module checks the age of this file (90 s). The module writes the iteration only if the
+  file is recent. Thus the map is live from the next mobsim after you open the page. A
+  minimized tab is also a viewer. Close the tab when you do not need the map.
+- **The disk keeps one iteration.** This is approximately 300 MB for a 10 % sample of a large
+  city. The module deletes the old recording when the next one starts. The recording directory
+  is `~/.matsim_viz/live/<date-time-pid>`, outside the run output directory. The file
+  `viz_live.json` in the run output tells the visualizer where this directory is. At start,
+  the server deletes the recordings that nobody used for one day.
+- **A recording failure does not touch the run.** If the disk is full or the directory is
+  gone, the recording stops with a warning in the log. The run continues.
+- In the events source list, the recorded iteration has the name "Iteration N (live
+  recording)". After the end of the mobsim, it stays available until the recording of the
+  next iteration starts.
+
+JVM properties:
+
+- `-Dmatsim.viz.always=true`: write each iteration, also without a viewer.
+- `-Dmatsim.viz.dir=<path>`: the recording root instead of `~/.matsim_viz`.
+
+The live recording must be identical, record by record, to the parsed events file of the same
+iteration. The link order is common (by ID). The logic is in two places: `CacheWriter.java`
+and `CacheBuilder` (`matsim_viz.py`). `tests/test_viz_live.py` checks this on real runs of
+small scenarios.
+
+## How the map shows movement
+
+A vehicle moves along a link at free speed and stops at the tail of the queue. The queue
+position is the number of vehicles that entered the link before and did not leave it yet. The
+queue step is `effectivecellsize / (lanes × storageCapacityFactor)`. Thus the map shows the
+queue and the time when the queue fills the full link. This method does not need the future
+leave time. Thus a run in progress shows in the same way as a completed run.
+
+Simplifications:
+
+- A PT vehicle takes the same place in the queue as a car, although its equivalent length is
+  different.
+- The map does not show modes without network movement (walk, ride as passenger, teleported
+  modes).
+- In the "Speed" and "Flow" modes, the visualizer counts vehicles at the link leave event, as
+  `VolumesAnalyzer` of MATSim does. The traversal time uses only full traversals. It does not
+  use the first link after parking.
+
+## Cache
+
+The visualizer parses the events one time. For a 10 % sample of a large city, this takes
+approximately two minutes per iteration (700 MB gzip, 32 million link traversals). The result
+is in `~/.matsim_viz` (`--cache-dir`), approximately 290 MB per iteration. The next opening is
+immediate. At start, the server deletes the caches whose events file is gone or changed. It
+also prints the used disk space.
+
+The visualizer identifies a moved events file by its size and time. The cache then goes to the
+moved file without a new parse. This occurs at the end of a run, when MATSim moves the events
+of the last iteration to `output_events.xml.gz`. It also occurs after you move the output to an
+archive.
+
+`CacheBuilder` (`matsim_viz.py`) describes the cache layout. If you change the layout,
+increase `FORMAT` in `CacheBuilder` and in `CacheWriter.java`.
+
+## Requirements and limits
+
+- Python 3.9 or later (the tests use Python 3.12), the standard library and `pyproj` (network
+  coordinates to WGS84). To build the live module, you need a JDK of the same version as
+  MATSim (21).
+- The browser needs internet access for the map page. It loads MapLibre GL and deck.gl from
+  unpkg.com and the base map from basemaps.cartocdn.com. The main menu opens without internet
+  access. The model data stays on your computer: the server listens only on `127.0.0.1`.
+- One server shows all runs that it finds in the given paths. Each opened scenario keeps its
+  network in memory until the server stops.
+- The server reads the MATSim events in XML format (`.xml`, `.xml.gz`, `.xml.zst`).
+
+## Tests
+
+```bash
+python tests/test_viz.py
+```
+
+The end-to-end test of the live module starts real MATSim on small scenarios from its jar.
+It does five runs with a 256 MB heap, in approximately one minute. If `MATSIM_JAR` and `JAVA_HOME` are
+not set, the test skips:
+
+```powershell
+$env:MATSIM_JAR = "<MATSim project jar>"; $env:JAVA_HOME = "C:\Program Files\Microsoft\jdk-21.0.10.7-hotspot"; python tests\test_viz_live.py
+```
+
+## License
+
+MIT License. See the file `LICENSE`.

@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MATSim Viz</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --surface: #1a1a19; --plane: #0d0d0d;
+    --ink: #f0efec; --ink2: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255, 255, 255, 0.10);
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+    --s5: #d55181; --s6: #0ca30c; --s7: #9085e9; --s8: #e66767;
+    --good: #0ca30c; --warn: #fab219; --serious: #ec835a; --critical: #d03b3b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--plane); color: var(--ink);
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  /* app.js selects the main menu or the map; before that the page shows nothing */
+  body.boot > * { visibility: hidden; }
+  #menu { display: none; }
+  body.menu #menu { display: block; }
+  body.menu #map, body.menu .panel, body.menu #tip { display: none !important; }  /* #time sets its own display */
+
+  /* ---------------------------------------------------------------- map page */
+  #map { position: absolute; inset: 0; background: var(--plane); }
+  .panel { position: absolute; z-index: 2; background: rgba(26, 26, 25, 0.93);
+    border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+  #left { top: 12px; left: 12px; width: 290px; max-height: calc(100% - 150px); overflow-y: auto; }
+  #right { top: 12px; right: 12px; width: 320px; max-height: calc(100% - 150px); overflow-y: auto; }
+  #time { left: 12px; right: 12px; bottom: 12px; display: grid; gap: 6px 12px; align-items: center;
+    grid-template-columns: auto auto auto auto 1fr; }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  h2 { font-size: 12px; margin: 14px 0 6px; font-weight: 600; color: var(--ink2);
+    text-transform: uppercase; letter-spacing: 0.04em; }
+  .sub { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  select, button { font: inherit; color: var(--ink); background: var(--grid);
+    border: 1px solid var(--axis); border-radius: 6px; padding: 5px 9px; }
+  button { cursor: pointer; }
+  button:hover, select:hover { border-color: var(--muted); }
+  button[aria-pressed="true"] { background: var(--s1); border-color: var(--s1); }
+  :focus-visible { outline: 2px solid var(--s1); outline-offset: 1px; }
+  .head { display: flex; align-items: center; gap: 8px; }
+  #home { color: var(--ink2); text-decoration: none; border: 1px solid var(--axis); border-radius: 6px;
+    padding: 0 8px 2px; font-size: 17px; line-height: 1.2; }
+  #home:hover { border-color: var(--muted); color: var(--ink); }
+  .cap { display: block; margin: 8px 0 3px; color: var(--muted); font-size: 12px; }
+  #run, #src { width: 100%; }
+  .seg { display: flex; margin-top: 4px; }
+  .seg button { flex: 1; border-radius: 0; margin-left: -1px; padding: 5px 4px; }
+  .seg button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+  .seg button:last-child { border-radius: 0 6px 6px 0; }
+  .legend { list-style: none; margin: 8px 0 0; padding: 0; }
+  .legend li { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+  .legend label { display: flex; align-items: center; gap: 8px; cursor: pointer; flex: 1; }
+  .legend .n { color: var(--ink2); font-variant-numeric: tabular-nums; }
+  .sw { width: 12px; height: 12px; border-radius: 50%; flex: none; }
+  .sw.line { height: 4px; border-radius: 2px; width: 22px; }
+  .note { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+  #clock { font-size: 22px; font-variant-numeric: tabular-nums; min-width: 96px; }
+  #play { width: 40px; font-size: 15px; }
+  #seekwrap { display: grid; }
+  #hist { width: 100%; height: 40px; }
+  #seek { width: 100%; margin: 0; accent-color: var(--s1); background: transparent; }
+  #big { font-size: 20px; font-weight: 600; margin: 6px 0 0; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted);
+    margin-right: 6px; }
+  .dot.on { background: var(--good); }
+  .chart { position: relative; margin-top: 4px; }
+  #right .chart:empty::before { content: "Available after the first iteration"; color: var(--muted); font-size: 12px; }
+  .chart svg { display: block; width: 100%; overflow: visible; }
+  .chart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .chart text.v { fill: var(--ink); font-size: 12px; }
+  .chart details { color: var(--muted); font-size: 12px; }
+  .chart summary { cursor: pointer; width: max-content; }
+  .tbl { max-height: 150px; overflow: auto; margin-top: 4px; }
+  .tbl table { border-collapse: collapse; color: var(--ink2); font-variant-numeric: tabular-nums; }
+  .tbl th, .tbl td { text-align: right; padding: 1px 10px 1px 0; font-weight: 400; }
+  .tbl th { color: var(--muted); position: sticky; top: 0; background: var(--surface); }
+  .keys { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 0 0 4px; padding: 0; list-style: none;
+    font-size: 12px; color: var(--ink2); }
+  .keys li { display: flex; align-items: center; gap: 5px; }
+  .keys b { font-weight: 400; color: var(--ink); font-variant-numeric: tabular-nums; }
+  #tip { position: fixed; z-index: 5; pointer-events: none; display: none; background: var(--plane);
+    border: 1px solid var(--axis); border-radius: 6px; padding: 6px 9px; font-size: 12px;
+    font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #tip div { display: flex; align-items: center; gap: 6px; color: var(--ink2); }
+  #tip b { color: var(--ink); font-weight: 600; margin-left: auto; padding-left: 10px; }
+  #tip .h { color: var(--muted); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 6px 0 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  #msg { position: absolute; inset: 0; z-index: 9; display: none; place-items: center; text-align: center;
+    padding: 24px; background: var(--plane); }
+  #msg p { max-width: 520px; margin: 8px auto 14px; font-size: 13px; }
+  #msg a { color: var(--s1); }
+  .maplibregl-ctrl-attrib { font-size: 10px; }
+
+  /* --------------------------------------------------------------- main menu */
+  #menu { min-height: 100%; padding: 0 24px 48px; background:
+    radial-gradient(1100px 420px at 78% -80px, rgba(57, 135, 229, 0.20), transparent 70%),
+    radial-gradient(700px 320px at 8% -120px, rgba(25, 158, 112, 0.10), transparent 70%), var(--plane); }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  .hero { position: relative; padding: 56px 0 26px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand svg { width: 38px; height: 38px; flex: none; }
+  .brand h1 { font-size: 30px; font-weight: 650; letter-spacing: -0.01em; }
+  .lead { position: relative; max-width: 540px; margin: 12px 0 26px; color: var(--ink2); font-size: 15px; line-height: 1.5; }
+  .art { position: absolute; right: 0; top: 14px; width: 560px; height: 190px; pointer-events: none;
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 40%, #000 85%, transparent);
+    mask-image: linear-gradient(90deg, transparent, #000 40%, #000 85%, transparent); }
+  .art path { fill: none; stroke: var(--axis); stroke-width: 1.5; }
+  .art circle { offset-rotate: 0deg; animation: drive 18s linear infinite; }
+  @keyframes drive { to { offset-distance: 100%; } }
+  .bar { position: relative; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .search { position: relative; flex: 0 1 340px; }
+  .search svg { position: absolute; left: 11px; top: 50%; width: 15px; height: 15px; margin-top: -7.5px;
+    fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; }
+  .search input { width: 100%; font: inherit; font-size: 14px; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--axis); border-radius: 9px; padding: 9px 12px 9px 34px; }
+  .search input::placeholder { color: var(--muted); }
+  .search input:hover { border-color: var(--muted); }
+  .group { margin-top: 26px; }
+  .group h2 { margin: 0 0 10px; }
+  .group h2 span { margin-left: 6px; color: var(--muted); font-weight: 400; }
+  .cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); }
+  .card { display: block; padding: 14px 16px 13px; border-radius: 12px; color: inherit; text-decoration: none;
+    background: linear-gradient(180deg, #1f1f1d, var(--surface)); border: 1px solid var(--border);
+    transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease; }
+  .card:hover, .card:focus-visible { transform: translateY(-2px); border-color: rgba(57, 135, 229, 0.7);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45); }
+  .card .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 22px; }
+  .card h3 { margin: 10px 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+  /* the state has a text label and a shape, not only a color */
+  .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink2); }
+  .pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); font-style: normal; }
+  .pill.running { color: var(--ink); }
+  .pill.running i { background: var(--good); animation: pulse 1.6s ease-out infinite; }
+  .pill.completed i { width: auto; height: auto; background: none; }
+  .pill.completed i::before { content: "\2713"; }
+  .pill.stopped i { background: var(--warn); border-radius: 2px; }
+  .pill.nolog i { background: none; border: 1.5px solid var(--muted); }
+  @keyframes pulse { from { box-shadow: 0 0 0 0 rgba(12, 163, 12, 0.6); } to { box-shadow: 0 0 0 7px rgba(12, 163, 12, 0); } }
+  .chip { font-size: 11px; color: var(--ink2); border: 1px solid var(--axis); border-radius: 999px;
+    padding: 1px 8px; white-space: nowrap; }
+  .prog { height: 4px; border-radius: 2px; background: var(--grid); overflow: hidden; }
+  .prog b { display: block; height: 100%; border-radius: 2px; background: #6f6d68; }
+  .card.running .prog b { background: var(--good); }
+  .card.stopped .prog b { background: var(--warn); }
+  .card .line { margin-top: 8px; color: var(--ink2); font-variant-numeric: tabular-nums; }
+  .card .facts { margin-top: 2px; color: var(--muted); font-size: 12px; }
+  .foot { margin-top: 36px; }
+  @media (max-width: 900px) { .art { display: none; } .hero { padding-top: 32px; } }
+  @media (prefers-reduced-motion: reduce) {
+    .art circle, .pill.running i { animation: none; }
+    .card { transition: none; }
+  }
+</style>
+</head>
+<body class="boot">
+
+<main id="menu"><div class="wrap">
+  <header class="hero">
+    <svg class="art" viewBox="0 0 560 190" aria-hidden="true">
+      <path d="M0 150 C120 150 150 60 280 60 S440 110 560 40"/>
+      <path d="M40 20 C140 30 200 130 330 130 S480 150 560 120"/>
+      <path d="M260 0 C250 70 300 120 290 190"/>
+      <circle r="4" fill="#3987e5" style="offset-path: path('M0 150 C120 150 150 60 280 60 S440 110 560 40')"/>
+      <circle r="4" fill="#3987e5" style="offset-path: path('M0 150 C120 150 150 60 280 60 S440 110 560 40'); animation-delay: -7s"/>
+      <circle r="5" fill="#d95926" style="offset-path: path('M40 20 C140 30 200 130 330 130 S480 150 560 120'); animation-duration: 24s; animation-delay: -5s"/>
+      <circle r="4" fill="#3987e5" style="offset-path: path('M40 20 C140 30 200 130 330 130 S480 150 560 120'); animation-delay: -13s"/>
+      <circle r="4.5" fill="#199e70" style="offset-path: path('M260 0 C250 70 300 120 290 190'); animation-duration: 11s; animation-delay: -3s"/>
+    </svg>
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="8" fill="#16304f"/>
+        <path d="M7 22 L14 12 L25 9" fill="none" stroke="#3987e5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="7" cy="22" r="2.6" fill="#f0efec"/><circle cx="14" cy="12" r="2.6" fill="#d95926"/><circle cx="25" cy="9" r="2.6" fill="#199e70"/>
+      </svg>
+      <h1>MATSim Viz</h1>
+    </div>
+    <p class="lead">Vehicles, queues, speed and flow of a MATSim run on the map.
+      Replay a completed run, or follow a run live.</p>
+    <div class="bar">
+      <label class="search">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 L14 14"/></svg>
+        <input id="filter" type="search" placeholder="Filter scenarios" aria-label="Filter scenarios" autocomplete="off">
+      </label>
+      <span class="sub" id="count"></span>
+    </div>
+  </header>
+  <div id="groups"></div>
+  <footer class="foot sub" id="foot"></footer>
+</div></main>
+
+<div id="map"></div>
+
+<aside id="left" class="panel">
+  <div class="head">
+    <a id="home" href="./" title="All scenarios" aria-label="All scenarios" hidden>&lsaquo;</a>
+    <h1>MATSim Viz</h1>
+  </div>
+  <div class="sub" id="runname">Loading&hellip;</div>
+  <div id="runrow" hidden>
+    <label class="cap" for="run">Scenario</label>
+    <select id="run"></select>
+  </div>
+  <label class="cap" for="src">Events source</label>
+  <select id="src"></select>
+  <div class="note" id="srcnote"></div>
+
+  <h2>Color shows</h2>
+  <div class="seg" id="modes">
+    <button data-mode="kind" aria-pressed="true">Vehicles</button>
+    <button data-mode="speed" aria-pressed="false">Speed</button>
+    <button data-mode="volume" aria-pressed="false">Flow</button>
+  </div>
+  <ul class="legend" id="legend"></ul>
+  <p class="note" id="legendnote"></p>
+
+  <div id="info"></div>
+</aside>
+
+<aside id="right" class="panel">
+  <h2 style="margin-top:0">Run progress</h2>
+  <div><span class="dot" id="alive"></span><span id="alivetext" class="sub">No data</span></div>
+  <div id="big">&mdash;</div>
+  <div class="sub" id="eta"></div>
+  <div class="note" id="hint"></div>
+  <h2>Average score of executed plans</h2>
+  <div class="chart" id="c-score"></div>
+  <h2>Mode shares, %</h2>
+  <div class="chart" id="c-modes"></div>
+  <h2>Iteration duration, min</h2>
+  <div class="chart" id="c-dur"></div>
+</aside>
+
+<footer id="time" class="panel">
+  <button id="play" title="Play / pause (Space)" aria-label="Play or pause">&#9654;</button>
+  <select id="speed" aria-label="Playback speed" title="Simulation time that passes in one second">
+    <option value="1">&times;1</option><option value="10">&times;10</option><option value="30">&times;30</option>
+    <option value="60" selected>&times;60</option><option value="120">&times;120</option>
+    <option value="300">&times;300</option><option value="900">&times;900</option>
+  </select>
+  <button id="live" aria-pressed="false" title="Follow the run that is in progress">&#9679; Live</button>
+  <div id="clock">00:00:00</div>
+  <div id="seekwrap">
+    <canvas id="hist"></canvas>
+    <input id="seek" type="range" min="0" max="1" step="1" value="0" aria-label="Simulation time">
+  </div>
+</footer>
+
+<div id="tip"></div>
+<div id="msg"><div><h1 id="msghead"></h1><p class="sub" id="msgtext"></p><a id="msglink" href="./">All scenarios</a></div></div>
+
+<script src="app.js"></script>
+</body>
+</html>

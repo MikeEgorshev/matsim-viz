@@ -1,0 +1,3 @@
+pyproj
+# Optional. It is necessary only for .zst output files with a Python version before 3.14:
+# zstandard

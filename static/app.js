@@ -1,0 +1,629 @@
+'use strict';
+/* MATSim Viz client. matsim_viz.py supplies the data. CacheBuilder in that file describes the record layout. */
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const hms = (t) => [t / 3600, (t / 60) % 60, t % 60].map((v) => String(Math.floor(v)).padStart(2, '0')).join(':');
+const num = (v, d = 0) => v.toLocaleString('en-US', {minimumFractionDigits: d, maximumFractionDigits: d});
+let RUN = new URLSearchParams(location.search).get('run');  // scenario id; null on the main menu
+async function api(path, binary) {
+  // each request for scenario data names the scenario
+  const scoped = RUN && path.startsWith('/api/') && path !== '/api/runs';
+  const r = await fetch(scoped ? `${path}${path.includes('?') ? '&' : '?'}run=${encodeURIComponent(RUN)}` : path);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `${path}: ${r.status}`);
+  return binary ? r.arrayBuffer() : r.json();
+}
+
+// Data-visualization palette for a dark surface. On the map, two dots of different classes can be adjacent,
+// and only the first three colors pass the all-pairs check. The other vehicle kinds go into "Other".
+const SERIES = ['#3987e5', '#d95926', '#199e70', '#c98500', '#d55181', '#0ca30c', '#9085e9', '#e66767'];
+const CLASSES = [
+  {name: 'Cars', rgb: [57, 135, 229], r: 5},
+  {name: 'Public transport', rgb: [217, 89, 38], r: 9},
+  {name: 'Trucks', rgb: [25, 158, 112], r: 7},
+  {name: 'Other', rgb: [137, 135, 129], r: 5},
+];
+const classOf = (kind) => (kind === 'car' ? 0 : kind === 'pt' ? 1 : /^(truck|freight|hgv)/.test(kind) ? 2 : 3);
+// the order of the modes sets the color of a series: the color belongs to the mode, not to its position in the table
+const MODES = {car: 'car', pt: 'PT', truck: 'truck', taxi: 'taxi', ride: 'car passenger', walk: 'walk', bike: 'bike'};
+const INK = [240, 239, 236], NEUTRAL = [137, 135, 129];
+const SPEED = [  // traffic state: the ratio of the speed to the free speed
+  {min: 0.7, name: 'Free flow: 70 % of free speed or more', rgb: NEUTRAL},
+  {min: 0.5, name: 'Slow: 50-70 %', rgb: [250, 178, 25]},
+  {min: 0.3, name: 'Heavy: 30-50 %', rgb: [236, 131, 90]},
+  {min: 0, name: 'Congested: less than 30 %', rgb: [208, 59, 59]},
+];
+const FLOW = [  // one hue from dark to light: a larger flow is lighter
+  {min: 2500, rgb: [183, 211, 246]}, {min: 1500, rgb: [134, 182, 239]}, {min: 1000, rgb: [85, 152, 231]},
+  {min: 600, rgb: [42, 120, 214]}, {min: 300, rgb: [28, 92, 171]}, {min: 100, rgb: [16, 66, 129]},
+];
+const OFFSET_M = 3;  // offset to the right of the link axis, so that the two directions do not overlap
+const LIBS = 'https://unpkg.com/';
+const STATE = {running: 'Running', completed: 'Completed', stopped: 'Stopped', nolog: 'No log'};
+
+const S = {
+  net: null, n: 0, src: null, meta: null, t: 0, playing: false, speed: 60, live: false, mode: 'kind',
+  show: [true, true, true, true], chunks: new Map(), bins: new Map(), bin: -1, dirty: true,
+  last: performance.now(), status: null, sample: 0.1, storage: 1, linkData: null,
+  R: null, shown: 0, counts: [0, 0, 0, 0],  // chunk of the last frame, vehicles in the frame, vehicles by class
+};
+let map, overlay, SRC, TGT, DX, DY, FFT, TT0, QSTEP, QCNT, LCOL, LW, POS, COL, RAD, PICK, KCLASS = [];
+
+// --------------------------------------------------------------------- start
+
+// Full-page message: a load state or an error. An empty heading removes the message.
+function message(head, text = '', link = false) {
+  $('msg').style.display = head ? 'grid' : 'none';
+  $('msghead').textContent = head;
+  $('msgtext').textContent = text;
+  $('msglink').hidden = !link;
+}
+
+// The map libraries load only on the map page: the main menu must open immediately and without the internet.
+function loadLibs() {
+  const css = document.createElement('link');
+  css.rel = 'stylesheet';
+  css.href = `${LIBS}maplibre-gl@4.7.1/dist/maplibre-gl.css`;
+  document.head.insertBefore(css, document.head.querySelector('style'));  // the page styles must stay stronger
+  return Promise.all(['maplibre-gl@4.7.1/dist/maplibre-gl.js', 'deck.gl@9.1.0/dist.min.js'].map((src) => new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = LIBS + src; s.onload = ok; s.onerror = fail;
+    document.head.append(s);
+  })));
+}
+
+async function start() {
+  const list = await api('/api/runs');
+  if (!RUN && list.runs.length !== 1) return showMenu(list);
+  RUN = RUN || list.runs[0].id;  // one scenario: the menu has nothing to select
+  document.body.className = '';
+  fillRuns(list);
+  message('Loading the scenario…', 'The first time, the server reads the network. This can take some seconds.');
+  try { await loadLibs(); } catch (e) {
+    return message('The map libraries did not load',
+      'Access to unpkg.com is necessary (MapLibre GL and deck.gl). Check the network connection and load the page again.');
+  }
+  const [run, net] = await Promise.all([api('/api/run'), api('/api/network')]);
+  $('runname').textContent = run.path.split(/[\\/]/).slice(-3).join(' / ');
+  $('runname').title = run.path;
+  document.title = `MATSim Viz - ${run.name}`;
+  S.sample = parseFloat(run.cfg['qsim.flowCapacityFactor']) || 1;
+  S.storage = parseFloat(run.cfg['qsim.storageCapacityFactor']) || S.sample;
+  prepareNetwork(net);
+
+  let style = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
+  try { await api(style); } catch (e) {  // no internet: a map without a base map
+    style = {version: 8, sources: {}, layers: [{id: 'bg', type: 'background', paint: {'background-color': '#0d0d0d'}}]};
+  }
+  message('');
+  map = new maplibregl.Map({container: 'map', style, bounds: S.bounds, fitBoundsOptions: {padding: 60},
+    attributionControl: {compact: true}});
+  map.addControl(new maplibregl.NavigationControl({showCompass: false}), 'bottom-right');
+  overlay = new deck.MapboxOverlay({layers: [], pickingRadius: 6});  // a link is one pixel wide: a click needs a tolerance
+  map.addControl(overlay);
+  map.on('zoom', () => { S.dirty = true; });
+
+  paintLinks();
+  bindUi();
+  drawLegend();
+  await pollStatus();
+  setInterval(pollStatus, 2000);
+  requestAnimationFrame(tick);
+}
+
+// ----------------------------------------------------------------- main menu
+
+function ago(t) {
+  const s = Date.now() / 1000 - t;
+  if (!t) return '';
+  if (s < 90) return 'now';
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  if (s < 30 * 86400) return `${Math.round(s / 86400)} d ago`;
+  return new Date(t * 1000).toISOString().slice(0, 10);
+}
+
+function card(r) {
+  const it = r.iteration, last = r.last_iteration;
+  const done = r.state === 'completed' ? 100 : it !== null && last ? Math.min(100, 100 * it / last) : 0;
+  const line = it === null ? 'No run log'
+    : `Iteration ${it}${last ? ` of ${last}` : ''}${r.state === 'running' && r.phase ? ` · ${r.phase}${r.clock ? ` ${r.clock}` : ''}` : ''}`;
+  const facts = [
+    r.live ? 'Live module' : r.events ? `${r.events} events ${r.events === 1 ? 'file' : 'files'}` : 'No events file',
+    r.updated ? `Updated ${ago(r.updated)}` : '',
+  ].filter(Boolean).join(' · ');
+  return `<a class="card ${r.state}" href="?run=${encodeURIComponent(r.id)}" title="${esc(r.id)}">
+    <div class="top"><span class="pill ${r.state}"><i></i>${STATE[r.state]}</span>
+      ${r.sample > 0 && r.sample < 1 ? `<span class="chip">${num(r.sample * 100, r.sample < 0.01 ? 1 : 0)} % sample</span>` : ''}</div>
+    <h3>${esc(r.name)}</h3>
+    <div class="prog"><b style="width:${done}%"></b></div>
+    <div class="line">${esc(line)}</div>
+    <div class="facts">${esc(facts)}</div></a>`;
+}
+
+function showMenu(list) {
+  document.body.className = 'menu';
+  const input = $('filter');
+  const render = () => {
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const groups = new Map();
+    for (const r of list.runs) {
+      if (!words.every((w) => r.id.toLowerCase().includes(w))) continue;
+      if (!groups.has(r.group)) groups.set(r.group, []);
+      groups.get(r.group).push(r);
+    }
+    // the most recent work first: a run in progress, then the newest log
+    const rank = (r) => (r.state === 'running' ? 1e12 : 0) + r.updated;
+    const sorted = [...groups].map(([g, rs]) => [g, rs.sort((a, b) => rank(b) - rank(a))])
+      .sort((a, b) => rank(b[1][0]) - rank(a[1][0]));
+    const focus = document.activeElement && document.activeElement.getAttribute('href');
+    $('groups').innerHTML = sorted.map(([g, rs]) => `<section class="group">
+      <h2>${esc(g.split('/').join(' / ') || 'Scenarios')}<span>${rs.length}</span></h2>
+      <div class="cards">${rs.map(card).join('')}</div></section>`).join('')
+      || `<p class="sub" style="margin-top:26px">${list.runs.length ? 'No scenario agrees with the filter.'
+        : 'No MATSim run output directory was found.'}</p>`;
+    if (focus) {  // the list is new after each poll: keep the keyboard position
+      const again = [...document.querySelectorAll('.card')].find((a) => a.getAttribute('href') === focus);
+      if (again) again.focus();
+    }
+    const running = list.runs.filter((r) => r.state === 'running').length;
+    const shown = sorted.reduce((s, g) => s + g[1].length, 0), all = list.runs.length;
+    $('count').textContent = `${shown < all ? `${shown} of ` : ''}${all} ${all === 1 ? 'scenario' : 'scenarios'}`
+      + (running ? ` · ${running} running` : '');
+    // the directory names only: a full path can contain a user name, and the page can go into a screen recording
+    $('foot').textContent = 'The server answers only on this computer (127.0.0.1). Search directories: '
+      + list.paths.map((p) => p.split(/[\\/]/).filter(Boolean).pop()).join(', ');
+    $('foot').title = list.paths.join('\n');
+  };
+  input.oninput = render;
+  document.addEventListener('keydown', (e) => {
+    if (e.key === '/' && e.target !== input) { e.preventDefault(); input.focus(); }
+  });
+  render();
+  setInterval(async () => {
+    try { list = await api('/api/runs'); } catch (e) { return; }  // the server stopped: keep the last list
+    render();
+  }, 5000);
+}
+
+// The scenario list on the map page. A new selection loads the page again: all state of the old scenario goes away.
+function fillRuns(list) {
+  const groups = new Map();
+  for (const r of list.runs) {
+    if (!groups.has(r.group)) groups.set(r.group, []);
+    groups.get(r.group).push(r);
+  }
+  const sel = $('run');
+  sel.innerHTML = [...groups].map(([g, rs]) => {
+    const opts = rs.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}${r.state === 'running' ? ' (running)' : ''}</option>`).join('');
+    return g ? `<optgroup label="${esc(g.split('/').join(' / '))}">${opts}</optgroup>` : opts;
+  }).join('');
+  sel.value = RUN;
+  sel.onchange = () => { location.search = `?run=${encodeURIComponent(sel.value)}`; };
+  $('runrow').hidden = $('home').hidden = list.runs.length < 2;
+}
+
+// ------------------------------------------------------------ network and map
+
+function prepareNetwork(net) {
+  const n = S.n = net.ids.length;
+  S.net = net;
+  SRC = new Float64Array(2 * n); TGT = new Float64Array(2 * n);
+  DX = new Float64Array(n); DY = new Float64Array(n);
+  FFT = new Float32Array(n); TT0 = new Float32Array(n); QSTEP = new Float32Array(n);
+  QCNT = new Uint16Array(n); LCOL = new Uint8Array(4 * n); LW = new Float32Array(n);
+  let x0 = 180, y0 = 90, x1 = -180, y1 = -90;
+  for (let i = 0; i < n; i++) {
+    const ax = net.x0[i], ay = net.y0[i], bx = net.x1[i], by = net.y1[i];
+    const kx = 111320 * Math.cos((ay + by) * Math.PI / 360), ky = 110540;
+    let ux = (bx - ax) * kx, uy = (by - ay) * ky;
+    const len = Math.hypot(ux, uy) || 1;
+    ux /= len; uy /= len;
+    const ox = OFFSET_M * uy / kx, oy = -OFFSET_M * ux / ky;  // right normal
+    SRC[2 * i] = ax + ox; SRC[2 * i + 1] = ay + oy; TGT[2 * i] = bx + ox; TGT[2 * i + 1] = by + oy;
+    DX[i] = bx - ax; DY[i] = by - ay;
+    FFT[i] = Math.max(1, net.len[i] / net.fs[i]);
+    TT0[i] = Math.floor(net.len[i] / net.fs[i]) + 1;  // QSim cannot traverse a link faster: its time step is one second
+    QSTEP[i] = net.cell / (net.lanes[i] * S.storage) / Math.max(1, net.len[i]);
+    if (!net.pt[i]) { x0 = Math.min(x0, ax, bx); x1 = Math.max(x1, ax, bx); y0 = Math.min(y0, ay, by); y1 = Math.max(y1, ay, by); }
+  }
+  S.bounds = [[x0, y0], [x1, y1]];
+}
+
+// Color and width of the links for the selected mode and time interval.
+function paintLinks() {
+  const n = S.n, net = S.net, B = S.mode === 'kind' ? null : S.bins.get(S.bin);
+  const hours = S.meta ? S.meta.bin_s / 3600 : 0.25;
+  for (let i = 0; i < n; i++) {
+    let rgb = NEUTRAL, a = net.pt[i] ? 30 : 90, w = 1;
+    if (B) {
+      const flow = (B[i] / S.sample + B[n + i]) / hours;  // veh/h scaled to the full population; PT vehicles are not scaled
+      w = flow > 0 ? Math.min(7, 1 + Math.sqrt(flow) / 18) : 0.6;
+      a = flow > 0 ? 230 : 40;
+      if (S.mode === 'volume') {
+        const c = FLOW.find((f) => flow >= f.min);
+        if (c) rgb = c.rgb; else a = 60;
+      } else if (B[2 * n + i]) {
+        const tt = B[3 * n + i] / B[2 * n + i];
+        const ratio = tt - TT0[i] < 2 ? 1 : TT0[i] / tt;  // a delay of less than two seconds gets no color
+        rgb = SPEED.find((s) => ratio >= s.min).rgb;
+        if (rgb === NEUTRAL) a = 110;
+      }
+    }
+    LCOL[4 * i] = rgb[0]; LCOL[4 * i + 1] = rgb[1]; LCOL[4 * i + 2] = rgb[2]; LCOL[4 * i + 3] = a;
+    LW[i] = w;
+  }
+  S.linkData = {length: n, attributes: {
+    getSourcePosition: {value: SRC, size: 2}, getTargetPosition: {value: TGT, size: 2},
+    getColor: {value: LCOL, size: 4, normalized: true}, getWidth: {value: LW, size: 1}}};
+  S.dirty = true;
+}
+
+// -------------------------------------------------------------- events source
+
+async function selectSource(key) {
+  S.src = key; S.meta = null; S.chunks.clear(); S.bins.clear(); S.bin = -1; S.t = 0; S.playing = true;
+  S.R = null; S.shown = 0; S.counts = [0, 0, 0, 0];
+  $('src').value = key;
+  $('info').innerHTML = '';
+  await pollMeta();
+  const m = S.meta;
+  if (m && m.state !== 'building') S.t = Math.min(8 * 3600, m.chunks * m.chunk_s / 2);  // a complete source starts at the morning peak
+  syncUi();
+}
+
+// Does the map follow the mobsim now? Live mode is on, and the current iteration writes the selected
+// source: an events file (it.N) or a live recording (live.N).
+function chasing() {
+  const log = S.status && S.status.log;
+  return S.live && S.meta && S.meta.state === 'building' && log && log.age_s !== null && log.age_s < 90
+    && (S.src === `it.${log.iteration}` || S.src === `live.${log.iteration}`);
+}
+
+const sourceName = (key) => (key === 'output' ? 'Final output'
+  : `Iteration ${key.slice(key.indexOf('.') + 1)}${key.startsWith('live.') ? ' (live recording)' : ''}`);
+
+async function pollMeta() {
+  if (!S.src) return;
+  const key = S.src;
+  let m;
+  try { m = await api(`/api/meta?src=${encodeURIComponent(key)}`); } catch (e) { return; }
+  if (key !== S.src) return;
+  S.meta = m;
+  KCLASS = m.kinds.map(classOf);
+  const end = m.chunks * m.chunk_s;
+  $('seek').max = Math.max(1, end - 1);
+  const state = {building: chasing() ? `Mobsim in progress. Live display, recorded to ${hms(end)}.`
+    : `The server parses the events: ${hms(end)} of simulation time.`, done: '',
+    truncated: 'The events file is not complete. The map shows the recorded part.', error: `Parse error: ${m.error}`}[m.state];
+  $('srcnote').textContent = [state, m.unknown_links ? `Events on links that are not in this network: ${num(m.unknown_links)}.` : '']
+    .filter(Boolean).join(' ');
+  drawHist();
+  S.dirty = true;
+  if (m.state === 'building') setTimeout(pollMeta, 1000);
+}
+
+function chunk(k) {
+  const have = S.chunks.get(k);
+  if (have !== undefined) return have || null;
+  S.chunks.set(k, 0);  // 0: the request is in progress
+  const key = S.src;
+  api(`/api/chunk?src=${encodeURIComponent(key)}&i=${k}`, true).then((buf) => {
+    if (key !== S.src) return;
+    S.chunks.set(k, new Uint32Array(buf));
+    for (const old of S.chunks.keys()) if (Math.abs(old - k) > 6) S.chunks.delete(old);
+    S.dirty = true;
+  }).catch(() => setTimeout(() => { S.chunks.delete(k); S.dirty = true; }, 1000));  // try again after one second, not each frame
+  return null;
+}
+
+function ensureBin(b) {
+  if (b === S.bin || !S.meta || b >= S.meta.bins) return;
+  const have = S.bins.get(b);
+  if (have) { S.bin = b; paintLinks(); return; }
+  if (have === null) return;  // the request is in progress; the map keeps the previous bin until the answer
+  S.bins.set(b, null);
+  const key = S.src;
+  api(`/api/bin?src=${encodeURIComponent(key)}&i=${b}`, true).then((buf) => {
+    if (key !== S.src) return;
+    S.bins.set(b, new Uint32Array(buf));
+    for (const old of S.bins.keys()) if (Math.abs(old - b) > 8) S.bins.delete(old);
+    S.dirty = true;
+  }).catch(() => setTimeout(() => { S.bins.delete(b); S.dirty = true; }, 1000));
+}
+
+// --------------------------------------------------------------------- frame
+
+// Positions of the vehicles at time t. A vehicle moves along the link at the free speed and stops at the
+// end of the queue. Its place from the end of the link is the number of vehicles that entered earlier
+// and are still on the link. This shows the queues and their spillback to the previous link. The future
+// exit time is not necessary, thus the model also applies to a run in progress. The records of a chunk
+// are in the order of entry to the link (FIFO).
+// shortcut: each vehicle takes one place in the queue, without a passenger car equivalent (PCE);
+// read the PCE from the vehicle types if bus queues become a subject of the analysis.
+function place(R, t) {
+  const n = R.length >> 2;
+  if (!POS || POS.length < 2 * n) {
+    POS = new Float64Array(2 * n); COL = new Uint8Array(4 * n); RAD = new Float32Array(n); PICK = new Uint32Array(n);
+  }
+  QCNT.fill(0);
+  const byKind = S.mode === 'kind', counts = [0, 0, 0, 0];
+  let m = 0;
+  for (let i = 0, j = 0; i < n; i++, j += 4) {
+    const t0 = R[j];
+    if (t0 > t) continue;
+    const w = R[j + 1], dur = w & 0xFFFF;
+    if (dur !== 0xFFFF && t0 + dur <= t) continue;
+    const l = R[j + 2], kf = (w >>> 16) & 0xFF, c = KCLASS[kf & 127];
+    const rank = QCNT[l]++;
+    counts[c]++;
+    if (!S.show[c]) continue;
+    let f = kf & 128 ? 1 : (t - t0) / FFT[l];
+    const q = 1 - rank * QSTEP[l];
+    if (f > q) f = q;
+    if (f < 0) f = 0;
+    POS[2 * m] = SRC[2 * l] + DX[l] * f; POS[2 * m + 1] = SRC[2 * l + 1] + DY[l] * f;
+    const rgb = byKind ? CLASSES[c].rgb : INK;
+    COL[4 * m] = rgb[0]; COL[4 * m + 1] = rgb[1]; COL[4 * m + 2] = rgb[2]; COL[4 * m + 3] = byKind ? 235 : 150;
+    RAD[m] = CLASSES[c].r;
+    PICK[m] = i;
+    m++;
+  }
+  S.counts = counts;
+  return m;
+}
+
+function draw() {
+  const m = S.meta;
+  if (m && m.chunks) {
+    const k = Math.min(Math.floor(S.t / m.chunk_s), m.chunks - 1);
+    const loaded = chunk(k);
+    if (loaded) { S.R = loaded; S.shown = place(loaded, S.t); }  // while the chunk loads, the map keeps the previous frame
+    if ((S.playing || S.live) && k + 1 < m.chunks) chunk(k + 1);
+    if (S.mode !== 'kind') ensureBin(Math.min(Math.floor(S.t / m.bin_s), m.bins - 1));
+  }
+  const shown = S.shown, R = S.R;
+  const {LineLayer, ScatterplotLayer} = deck;
+  overlay.setProps({layers: [
+    new LineLayer({id: 'links', data: S.linkData, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
+      onClick: (info) => showLink(info.index)}),
+    new ScatterplotLayer({id: 'veh', data: {length: shown, attributes: {
+      getPosition: {value: POS ? POS.subarray(0, 2 * shown) : new Float64Array(0), size: 2},
+      getFillColor: {value: COL ? COL.subarray(0, 4 * shown) : new Uint8Array(0), size: 4, normalized: true},
+      getRadius: {value: RAD ? RAD.subarray(0, shown) : new Float32Array(0), size: 1}}},
+      // at a small zoom the dots are smaller, or the city becomes one spot
+      radiusUnits: 'meters', radiusMinPixels: Math.max(1.1, Math.min(2.4, (map.getZoom() - 8.5) * 0.7)),
+      radiusMaxPixels: 10, pickable: true,
+      onClick: (info) => R && showVehicle(R[4 * PICK[info.index] + 3], R[4 * PICK[info.index] + 2])}),
+  ]});
+  $('clock').textContent = hms(S.t);
+  $('seek').value = Math.floor(S.t);
+}
+
+function tick(now) {
+  const dt = Math.min(0.5, (now - S.last) / 1000);  // after a return to the tab, the time does not jump
+  S.last = now;
+  const m = S.meta, end = m ? Math.max(0, m.chunks * m.chunk_s - 1) : 0;
+  if (chasing()) {
+    if (end - S.t > 2 * m.chunk_s) S.t = end - m.chunk_s;  // far behind: go to the front in one step
+    S.t += (end - S.t) * (1 - Math.exp(-dt / 1.5));
+    S.dirty = true;
+  } else if (S.playing) {
+    S.t = Math.min(end, S.t + dt * S.speed);
+    // at the end of the parsed part, wait while the server parses more; at the end of the day, stop
+    if (S.t >= end && m && m.state !== 'building') { S.playing = false; syncUi(); }
+    S.dirty = true;
+  }
+  if (S.dirty && overlay) { S.dirty = false; draw(); }
+  requestAnimationFrame(tick);
+}
+
+// ------------------------------------------------------------------ controls
+
+function syncUi() {
+  $('play').textContent = S.playing || chasing() ? '❚❚' : '▶';
+  $('live').setAttribute('aria-pressed', S.live);
+  for (const b of $('modes').children) b.setAttribute('aria-pressed', b.dataset.mode === S.mode);
+}
+
+function bindUi() {
+  // a pause or a seek while the map follows the mobsim changes to manual control
+  $('play').onclick = () => { if (chasing()) { S.live = false; S.playing = false; } else S.playing = !S.playing; syncUi(); };
+  $('speed').onchange = (e) => { S.speed = +e.target.value; };
+  $('live').onclick = () => { S.live = !S.live; syncUi(); };
+  $('seek').oninput = (e) => { if (chasing()) S.live = false; S.t = +e.target.value; S.dirty = true; syncUi(); };
+  $('src').onchange = (e) => selectSource(e.target.value);
+  $('modes').onclick = (e) => {
+    if (!e.target.dataset.mode) return;
+    S.mode = e.target.dataset.mode; S.bin = -1;
+    paintLinks(); syncUi(); drawLegend();
+  };
+  $('legend').onchange = (e) => { S.show[+e.target.dataset.c] = e.target.checked; S.dirty = true; };
+  document.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' && !/SELECT|INPUT|BUTTON/.test(e.target.tagName)) { e.preventDefault(); $('play').click(); }
+  });
+  setInterval(() => {  // the legend counters change four times each second, not each frame
+    S.counts.forEach((c, i) => { const el = $(`n${i}`); if (el) el.textContent = num(c); });
+  }, 250);
+  window.addEventListener('resize', drawHist);
+}
+
+function drawLegend() {
+  const sw = (rgb, line) => `<span class="sw${line ? ' line' : ''}" style="background:rgb(${rgb})"></span>`;
+  let html, note;
+  if (S.mode === 'kind') {
+    html = CLASSES.map((c, i) => `<li><label><input type="checkbox" data-c="${i}" ${S.show[i] ? 'checked' : ''}>
+      ${sw(c.rgb)}${c.name}</label><span class="n" id="n${i}">0</span></li>`).join('');
+    note = 'The number on the right is the vehicles on the network at this moment. A dot at the end of a link is a vehicle in a queue.';
+  } else if (S.mode === 'speed') {
+    html = SPEED.map((s) => `<li>${sw(s.rgb, 1)}${s.name}</li>`).join('');
+    note = `Mean link speed in ${S.meta ? S.meta.bin_s / 60 : 15} min, as a share of the free speed. The line width shows the flow.`;
+  } else {
+    html = FLOW.map((f, i) => `<li>${sw(f.rgb, 1)}${i ? `${num(f.min)}-${num(FLOW[i - 1].min)}` : `${num(f.min)} or more`} veh/h</li>`).join('');
+    note = `Flow in one direction. The sample is scaled to the full population (×${num(1 / S.sample, 1)}). PT vehicles are not scaled.`;
+  }
+  $('legend').innerHTML = html;
+  $('legendnote').textContent = note;
+}
+
+// Timeline: the vehicles on the network at the end of each chunk, all kinds together.
+function drawHist() {
+  const cv = $('hist'), m = S.meta;
+  const w = cv.width = cv.clientWidth * devicePixelRatio, h = cv.height = cv.clientHeight * devicePixelRatio;
+  const g = cv.getContext('2d');
+  g.clearRect(0, 0, w, h);
+  if (!m || !m.active.length) return;
+  const tot = m.active.map((a) => a.reduce((s, v) => s + v, 0)), max = Math.max(1, ...tot);
+  const bw = w / tot.length, dpr = devicePixelRatio, base = h - 14 * dpr;
+  g.fillStyle = '#52514e';
+  tot.forEach((v, i) => { const bh = (base - 2 * dpr) * v / max; g.fillRect(i * bw, base - bh, Math.max(1, bw - 1), bh); });
+  const hours = tot.length * m.chunk_s / 3600, every = hours > 12 ? 6 : hours > 4 ? 2 : 1;
+  g.fillStyle = '#898781';
+  g.font = `${11 * dpr}px system-ui, sans-serif`;
+  for (let hr = every; hr <= hours - every / 2; hr += every) g.fillText(`${String(hr).padStart(2, '0')}:00`, w * hr / hours - 14 * dpr, h - 2 * dpr);
+}
+
+// -------------------------------------------------------------- run progress
+
+async function pollStatus() {
+  let st;
+  try { st = await api('/api/status'); } catch (e) { return; }
+  if (!S.status && st.log.age_s !== null && st.log.age_s < 90) S.live = true;  // the run is in progress: follow it
+  S.status = st;
+  const sel = $('src'), keys = st.sources.map((s) => s.key);
+  if (keys.join() !== [...sel.options].map((o) => o.value).join()) {
+    sel.innerHTML = st.sources.map((s) => `<option value="${esc(s.key)}">${esc(sourceName(s.key))}</option>`).join('')
+      || '<option value="">No events yet</option>';
+    const newest = keys[keys.length - 1];
+    if (newest && (!S.src || S.live)) selectSource(newest);  // in live mode, go to the new events source
+    else if (S.src) sel.value = S.src;
+  }
+  syncUi();
+  const log = st.log, sw = st.stopwatch, lastIt = st.last_iteration;
+  const finished = log.phase === 'completed';
+  const alive = !finished && log.age_s !== null && log.age_s < 90;
+  $('alive').className = `dot${alive ? ' on' : ''}`;
+  $('alivetext').textContent = log.age_s === null ? 'No run log' : finished ? 'Run completed'
+    : alive ? 'Run in progress' : `No log output for ${num(Math.round(log.age_s / 60))} min`;
+  $('big').textContent = log.iteration === null ? '—'
+    : `Iteration ${log.iteration}${lastIt ? ` of ${lastIt}` : ''}`;
+  const recent = sw.slice(-5), mean = recent.reduce((s, r) => s + r.s, 0) / (recent.length || 1);
+  const left = log.iteration === null ? 0 : Math.max(0, lastIt - log.iteration) * mean;
+  $('eta').textContent = [finished ? '' : log.phase + (log.clock ? ` · simulation time ${log.clock}` : ''),
+    alive && left ? `approximately ${num(Math.round(left / 60))} min to the end` : ''].filter(Boolean).join(' · ');
+  // one line that tells why the map does not follow the mobsim now
+  const written = keys.includes(`it.${log.iteration}`) || keys.includes(`live.${log.iteration}`);
+  $('hint').textContent = !alive || written ? ''
+    : st.module ? 'The live module is active. The map follows the mobsim from the next iteration.'
+      : 'This iteration writes no events file. Only this panel is live. To see each iteration on the map, start the run with the live module (README.md).';
+
+  const col = (t, name) => t.rows.map((r) => r[t.head.indexOf(name)]);
+  if (st.score.rows.length) {
+    lineChart($('c-score'), col(st.score, 'iteration'), [{name: 'score', color: SERIES[0],
+      values: col(st.score, st.score.head.includes('avg_executed') ? 'avg_executed' : st.score.head[1])}], 2);
+  }
+  if (st.modes.rows.length) {
+    // the truck subtypes go into one series: three lines of one color are not distinguishable
+    const rows = {};
+    st.modes.head.slice(1).forEach((h, i) => {
+      const key = /^(truck|freight|hgv)/.test(h) ? 'truck' : h;
+      const v = st.modes.rows.map((r) => r[i + 1] * 100);
+      rows[key] = rows[key] ? rows[key].map((x, j) => x + v[j]) : v;
+    });
+    const order = [...Object.keys(MODES).filter((k) => rows[k]), ...Object.keys(rows).filter((k) => !MODES[k])].slice(0, 8);
+    lineChart($('c-modes'), col(st.modes, 'iteration'), order.map((k) => ({name: MODES[k] || k,
+      color: SERIES[MODES[k] ? Object.keys(MODES).indexOf(k) : order.indexOf(k)], values: rows[k]})), 1);
+  }
+  if (sw.length) lineChart($('c-dur'), sw.map((r) => r.it), [{name: 'duration', color: SERIES[0], values: sw.map((r) => r.s / 60)}], 1);
+}
+
+// Line chart: round ticks, the last value as a label or in the key, a crosshair with a tooltip,
+// and the same numbers as a table (a value must be readable without a pointer).
+// extreme ('max' | 'min'): label and mark the extreme value and not the last one. In a daily
+// profile the flow peak and the speed minimum are important, not the value at midnight.
+function lineChart(el, xs, series, digits, xname = 'iteration', extreme = '') {
+  const sig = JSON.stringify([xs.length, el.clientWidth, series.map((s) => [s.name, s.values[s.values.length - 1]])]);
+  if (el.dataset.sig === sig) return;  // the data did not change: keep the pointer state and the open table
+  el.dataset.sig = sig;
+  const wasOpen = el.querySelector('details') && el.querySelector('details').open;
+  const xfmt = (x) => `${xname} ${x}`;
+  const v0 = series[0].values;
+  const end = extreme ? v0.indexOf((extreme === 'min' ? Math.min : Math.max)(...v0)) : xs.length - 1;
+  const mark = extreme ? `${extreme} ${num(v0[end], digits)} at ${esc(xs[end])}` : num(v0[end], digits);
+  const W = el.clientWidth || 290, H = 104, L = 40, R = 8, T = 16, B = 18;
+  const all = series.flatMap((s) => s.values).filter(Number.isFinite);
+  let lo = Math.min(...all), hi = Math.max(...all);
+  if (hi === lo) { hi += 1; lo -= 1; }
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  const X = (i) => L + (W - L - R) * (xs.length > 1 ? i / (xs.length - 1) : 0.5);
+  const Y = (v) => T + (H - T - B) * (1 - (v - lo) / (hi - lo));
+  // round ticks: a step of 1, 2 or 5 times a power of ten, four lines at most
+  const raw = (hi - lo) / 3, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((k) => k * mag).find((s) => s >= raw);
+  const ticks = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) ticks.push(v + 0);  // +0 removes "-0"
+  const tickDigits = Math.max(0, -Math.floor(Math.log10(step)));
+  const keys = series.length > 1 ? `<ul class="keys">${series.map((s) => `<li><span class="sw line" style="background:${s.color};width:12px"></span>${esc(s.name)} <b>${num(s.values[s.values.length - 1], digits)}</b></li>`).join('')}</ul>` : '';
+  el.innerHTML = `${keys}<svg viewBox="0 0 ${W} ${H}" height="${H}">
+    ${ticks.map((v) => `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="#2c2c2a"/>
+      <text x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${num(v, tickDigits)}</text>`).join('')}
+    <text x="${L}" y="${H - 3}">${esc(xs[0])}</text><text x="${W - R}" y="${H - 3}" text-anchor="end">${esc(xs[xs.length - 1])}</text>
+    ${series.map((s) => `<polyline fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"
+      points="${s.values.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(' ')}"/>
+      <circle cx="${X(end).toFixed(1)}" cy="${Y(s.values[end]).toFixed(1)}" r="4" fill="${s.color}" stroke="#1a1a19" stroke-width="2"/>`).join('')}
+    ${series.length === 1 ? `<text class="v" x="${W - R}" y="11" text-anchor="end">${mark}</text>` : ''}
+    <line class="x" y1="${T}" y2="${H - B}" stroke="#898781" visibility="hidden"/>
+    <rect x="${L}" y="0" width="${W - L - R}" height="${H}" fill="transparent"/></svg>
+    <details${wasOpen ? ' open' : ''}><summary>Table</summary><div class="tbl"><table>
+      <tr><th>${esc(xname)}</th>${series.map((s) => `<th>${esc(s.name)}</th>`).join('')}</tr>
+      ${xs.map((x, i) => `<tr><td>${esc(x)}</td>${series.map((s) => `<td>${num(s.values[i], digits)}</td>`).join('')}</tr>`).join('')}
+    </table></div></details>`;
+  const svg = el.querySelector('svg'), cross = svg.querySelector('.x'), tip = $('tip');
+  svg.onmousemove = (e) => {
+    const box = svg.getBoundingClientRect();
+    const i = Math.max(0, Math.min(xs.length - 1, Math.round((e.clientX - box.left - L) / (W - L - R) * (xs.length - 1))));
+    cross.setAttribute('x1', X(i)); cross.setAttribute('x2', X(i)); cross.setAttribute('visibility', 'visible');
+    tip.innerHTML = `<div class="h">${esc(xfmt(xs[i]))}</div>` + series.map((s) =>
+      `<div><span class="sw line" style="background:${s.color};width:12px"></span>${esc(s.name)} <b>${num(s.values[i], digits)}</b></div>`).join('');
+    tip.style.display = 'block';
+    tip.style.left = `${Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8)}px`;
+    tip.style.top = `${e.clientY + 14}px`;
+  };
+  svg.onmouseleave = () => { cross.setAttribute('visibility', 'hidden'); tip.style.display = 'none'; };
+}
+
+// --------------------------------------------------- details after a click
+
+async function showLink(i) {
+  const net = S.net;
+  if (i < 0 || i >= S.n) return;
+  $('info').innerHTML = `<h2>Link ${esc(net.ids[i])}</h2>
+    ${net.pt[i] ? '<p class="note">For public transport only. In a PT pseudo-network this is a straight line between two stops, not a road.</p>' : ''}<dl>
+    <dt>Length</dt><dd>${num(net.len[i])} m</dd>
+    <dt>Free speed</dt><dd>${num(net.fs[i] * 3.6)} km/h</dd>
+    <dt>Capacity</dt><dd>${num(net.cap[i])} veh/h</dd>
+    <dt>Lanes</dt><dd>${num(net.lanes[i], 1)}</dd></dl>
+    <h2>Flow, veh/h</h2><div class="chart" id="c-flow"></div>
+    <h2>Speed, km/h</h2><div class="chart" id="c-speed"></div>`;
+  if (!S.src) return;
+  let d;
+  try { d = await api(`/api/link?src=${encodeURIComponent(S.src)}&i=${i}`); } catch (e) { return; }
+  if (!$('c-flow')) return;  // during the request, a different object took the details panel
+  const hours = d.bin_s / 3600, xs = d.rows.map((_, b) => hms(b * d.bin_s).slice(0, 5));
+  lineChart($('c-flow'), xs, [{name: 'flow', color: SERIES[0],
+    values: d.rows.map((r) => (r[0] / S.sample + r[1]) / hours)}], 0, 'time', 'max');
+  lineChart($('c-speed'), xs, [{name: 'speed', color: SERIES[0],
+    values: d.rows.map((r) => (r[2] ? net.len[i] / (r[3] / r[2]) : net.fs[i]) * 3.6)}], 0, 'time', 'min');
+}
+
+async function showVehicle(v, link) {
+  let d;
+  try { d = await api(`/api/vehicle?src=${encodeURIComponent(S.src)}&i=${v}`); } catch (e) { return; }
+  $('info').innerHTML = `<h2>Vehicle</h2><dl>
+    <dt>ID</dt><dd>${esc(d.id)}</dd>
+    <dt>Type</dt><dd>${esc(MODES[d.mode] || d.mode)}</dd>
+    ${d.line ? `<dt>PT line</dt><dd>${esc(d.line)}</dd><dt>PT route</dt><dd>${esc(d.route)}</dd>` : ''}
+    <dt>On link</dt><dd>${esc(S.net.ids[link])}</dd></dl>`;
+}
+
+start().catch((e) => { document.body.className = ''; message('The scenario did not open', e.message, true); });
