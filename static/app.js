@@ -89,15 +89,20 @@ async function start() {
   document.title = `MATSim Viz - ${run.name}`;
   S.sample = parseFloat(run.cfg['qsim.flowCapacityFactor']) || 1;
   S.storage = parseFloat(run.cfg['qsim.storageCapacityFactor']) || S.sample;
+  S.interval = run.cfg['controller.writeEventsInterval'];
+  S.outline = run.area;  // GeoJSON of the area boundary, or null
   prepareNetwork(net);
+  if (S.outline) S.bounds = geoBounds(S.outline) || S.bounds;  // the map opens on the outlined area
 
   let style = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
   try { await api(style); } catch (e) {  // no internet: a map without a base map
     style = {version: 8, sources: {}, layers: [{id: 'bg', type: 'background', paint: {'background-color': '#0d0d0d'}}]};
   }
   message('');
-  map = new maplibregl.Map({container: 'map', style, bounds: S.bounds, fitBoundsOptions: {padding: 60},
-    attributionControl: {compact: true}});
+  // the side panels and the time bar cover the map edges: if the window is wide enough, the outlined area is clear of them
+  const room = S.outline && innerWidth - 660 >= 120;
+  map = new maplibregl.Map({container: 'map', style, bounds: S.bounds,
+    fitBoundsOptions: {padding: room ? {top: 30, bottom: 110, left: 315, right: 345} : 60}, attributionControl: {compact: true}});
   map.addControl(new maplibregl.NavigationControl({showCompass: false}), 'bottom-right');
   overlay = new deck.MapboxOverlay({layers: [], pickingRadius: 6});  // a link is one pixel wide: a click needs a tolerance
   map.addControl(overlay);
@@ -123,18 +128,22 @@ function ago(t) {
   return new Date(t * 1000).toISOString().slice(0, 10);
 }
 
+// Can the map show vehicles for this run? It needs an events file or a recording of the live module.
+const watchable = (r) => r.events > 0 || r.live;
+
 function card(r) {
   const it = r.iteration, last = r.last_iteration;
   const done = r.state === 'completed' ? 100 : it !== null && last ? Math.min(100, 100 * it / last) : 0;
   const line = it === null ? 'No run log'
     : `Iteration ${it}${last ? ` of ${last}` : ''}${r.state === 'running' && r.phase ? ` · ${r.phase}${r.clock ? ` ${r.clock}` : ''}` : ''}`;
   const facts = [
-    r.live ? 'Live module' : r.events ? `${r.events} events ${r.events === 1 ? 'file' : 'files'}` : 'No events file',
+    r.live ? 'Live module' : r.events ? `${r.events} events ${r.events === 1 ? 'file' : 'files'}` : 'Statistics only',
     r.updated ? `Updated ${ago(r.updated)}` : '',
   ].filter(Boolean).join(' · ');
-  return `<a class="card ${r.state}" href="?run=${encodeURIComponent(r.id)}" title="${esc(r.id)}">
-    <div class="top"><span class="pill ${r.state}"><i></i>${STATE[r.state]}</span>
-      ${r.sample > 0 && r.sample < 1 ? `<span class="chip">${num(r.sample * 100, r.sample < 0.01 ? 1 : 0)} % sample</span>` : ''}</div>
+  return `<a class="card ${r.state}${watchable(r) ? '' : ' noev'}" href="?run=${encodeURIComponent(r.id)}" title="${esc(r.id)}">
+    <div class="top"><span class="pill ${r.state}"><i></i>${STATE[r.state]}</span><span class="chips">
+      ${watchable(r) ? '' : '<span class="chip">No events</span>'}
+      ${r.sample > 0 && r.sample < 1 ? `<span class="chip">${num(r.sample * 100, r.sample < 0.01 ? 1 : 0)} % sample</span>` : ''}</span></div>
     <h3>${esc(r.name)}</h3>
     <div class="prog"><b style="width:${done}%"></b></div>
     <div class="line">${esc(line)}</div>
@@ -148,6 +157,7 @@ function showMenu(list) {
     const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
     const groups = new Map();
     for (const r of list.runs) {
+      if ($('onlyev').checked && !watchable(r)) continue;
       if (!words.every((w) => r.id.toLowerCase().includes(w))) continue;
       if (!groups.has(r.group)) groups.set(r.group, []);
       groups.get(r.group).push(r);
@@ -175,7 +185,7 @@ function showMenu(list) {
       + list.paths.map((p) => p.split(/[\\/]/).filter(Boolean).pop()).join(', ');
     $('foot').title = list.paths.join('\n');
   };
-  input.oninput = render;
+  input.oninput = $('onlyev').onchange = render;
   document.addEventListener('keydown', (e) => {
     if (e.key === '/' && e.target !== input) { e.preventDefault(); input.focus(); }
   });
@@ -195,7 +205,10 @@ function fillRuns(list) {
   }
   const sel = $('run');
   sel.innerHTML = [...groups].map(([g, rs]) => {
-    const opts = rs.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}${r.state === 'running' ? ' (running)' : ''}</option>`).join('');
+    const opts = rs.map((r) => {
+      const tags = [r.state === 'running' ? 'running' : '', watchable(r) ? '' : 'no events'].filter(Boolean).join(', ');
+      return `<option value="${esc(r.id)}">${esc(r.name)}${tags ? ` (${tags})` : ''}</option>`;
+    }).join('');
     return g ? `<optgroup label="${esc(g.split('/').join(' / '))}">${opts}</optgroup>` : opts;
   }).join('');
   sel.value = RUN;
@@ -212,6 +225,8 @@ function prepareNetwork(net) {
   DX = new Float64Array(n); DY = new Float64Array(n);
   FFT = new Float32Array(n); TT0 = new Float32Array(n); QSTEP = new Float32Array(n);
   QCNT = new Uint16Array(n); LCOL = new Uint8Array(4 * n); LW = new Float32Array(n);
+  // a subarea (cut-out) run: the number of links in the simulated area; the map opens on this area
+  S.area = net.out.includes(1) ? net.out.filter((v) => !v).length : 0;
   let x0 = 180, y0 = 90, x1 = -180, y1 = -90;
   for (let i = 0; i < n; i++) {
     const ax = net.x0[i], ay = net.y0[i], bx = net.x1[i], by = net.y1[i];
@@ -225,9 +240,22 @@ function prepareNetwork(net) {
     FFT[i] = Math.max(1, net.len[i] / net.fs[i]);
     TT0[i] = Math.floor(net.len[i] / net.fs[i]) + 1;  // QSim cannot traverse a link faster: its time step is one second
     QSTEP[i] = net.cell / (net.lanes[i] * S.storage) / Math.max(1, net.len[i]);
-    if (!net.pt[i]) { x0 = Math.min(x0, ax, bx); x1 = Math.max(x1, ax, bx); y0 = Math.min(y0, ay, by); y1 = Math.max(y1, ay, by); }
+    if (!net.pt[i] && !(S.area && net.out[i])) { x0 = Math.min(x0, ax, bx); x1 = Math.max(x1, ax, bx); y0 = Math.min(y0, ay, by); y1 = Math.max(y1, ay, by); }
   }
   S.bounds = [[x0, y0], [x1, y1]];
+}
+
+// Corners of all coordinates of a GeoJSON object (FeatureCollection, Feature or geometry), or null.
+function geoBounds(g) {
+  const b = [[180, 90], [-180, -90]];
+  const walk = (c) => {
+    if (!Array.isArray(c)) return;
+    if (typeof c[0] !== 'number') return c.forEach(walk);
+    b[0][0] = Math.min(b[0][0], c[0]); b[0][1] = Math.min(b[0][1], c[1]);
+    b[1][0] = Math.max(b[1][0], c[0]); b[1][1] = Math.max(b[1][1], c[1]);
+  };
+  for (const f of g.features || [g]) walk((f.geometry || f).coordinates);
+  return b[0][0] <= b[1][0] ? b : null;
 }
 
 // Color and width of the links for the selected mode and time interval.
@@ -383,7 +411,7 @@ function draw() {
     if (S.mode !== 'kind') ensureBin(Math.min(Math.floor(S.t / m.bin_s), m.bins - 1));
   }
   const shown = S.shown, R = S.R;
-  const {LineLayer, ScatterplotLayer} = deck;
+  const {LineLayer, ScatterplotLayer, GeoJsonLayer} = deck;
   overlay.setProps({layers: [
     new LineLayer({id: 'links', data: S.linkData, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
       onClick: (info) => showLink(info.index)}),
@@ -395,6 +423,13 @@ function draw() {
       radiusUnits: 'meters', radiusMinPixels: Math.max(1.1, Math.min(2.4, (map.getZoom() - 8.5) * 0.7)),
       radiusMaxPixels: 10, pickable: true,
       onClick: (info) => R && showVehicle(R[4 * PICK[info.index] + 3], R[4 * PICK[info.index] + 2])}),
+    // the boundary of the simulated area: a white line on a dark casing, above the vehicles
+    ...(S.outline ? [
+      new GeoJsonLayer({id: 'area-casing', data: S.outline, filled: false, lineWidthUnits: 'pixels',
+        getLineWidth: 5, getLineColor: [13, 13, 13, 160]}),
+      new GeoJsonLayer({id: 'area', data: S.outline, filled: false, lineWidthUnits: 'pixels',
+        getLineWidth: 2, getLineColor: [...INK, 235]}),
+    ] : []),
   ]});
   $('clock').textContent = hms(S.t);
   $('seek').value = Math.floor(S.t);
@@ -462,6 +497,8 @@ function drawLegend() {
     html = FLOW.map((f, i) => `<li>${sw(f.rgb, 1)}${i ? `${num(f.min)}-${num(FLOW[i - 1].min)}` : `${num(f.min)} or more`} veh/h</li>`).join('');
     note = `Flow in one direction. The sample is scaled to the full population (×${num(1 / S.sample, 1)}). PT vehicles are not scaled.`;
   }
+  if (S.outline) note += ' The white line is the boundary of the simulated area.';
+  if (S.area) note += ` The simulated area has ${num(S.area)} links. Outside it, the link capacity is 1,000,000 veh/h or more.`;
   $('legend').innerHTML = html;
   $('legendnote').textContent = note;
 }
@@ -491,9 +528,10 @@ async function pollStatus() {
   if (!S.status && st.log.age_s !== null && st.log.age_s < 90) S.live = true;  // the run is in progress: follow it
   S.status = st;
   const sel = $('src'), keys = st.sources.map((s) => s.key);
-  if (keys.join() !== [...sel.options].map((o) => o.value).join()) {
+  if (keys.join() !== sel.dataset.keys) {  // also at the first poll of a run that has no source
+    sel.dataset.keys = keys.join();
     sel.innerHTML = st.sources.map((s) => `<option value="${esc(s.key)}">${esc(sourceName(s.key))}</option>`).join('')
-      || '<option value="">No events yet</option>';
+      || '<option value="">No events</option>';
     const newest = keys[keys.length - 1];
     if (newest && (!S.src || S.live)) selectSource(newest);  // in live mode, go to the new events source
     else if (S.src) sel.value = S.src;
@@ -511,6 +549,18 @@ async function pollStatus() {
   const left = log.iteration === null ? 0 : Math.max(0, lastIt - log.iteration) * mean;
   $('eta').textContent = [finished ? '' : log.phase + (log.clock ? ` · simulation time ${log.clock}` : ''),
     alive && left ? `approximately ${num(Math.round(left / 60))} min to the end` : ''].filter(Boolean).join(' · ');
+  // a run without events: the map has no vehicles, and the page must tell why
+  document.body.classList.toggle('noevents', !keys.length);
+  const off = S.interval === '0' && !st.module;  // the run writes no events, and no module records it
+  $('noevtext').textContent = [
+    st.module ? (alive ? 'The live module records the next iteration.' : 'The recording of the live module is not available.')
+      : off ? 'MATSim wrote no events: the configuration of this run sets writeEventsInterval to 0.'
+        : alive ? 'MATSim did not write an events file yet.'
+          : 'The output directory of this run has no events file (output_events.xml.gz or ITERS/it.N/N.events.xml.gz).',
+    'The map shows the network only. The panel on the right shows the run statistics.',
+    off ? 'To see the vehicles, set writeEventsInterval to 1 or more. Then start the run again. '
+      + 'As an alternative, start the run with the live module (README.md).' : '',
+  ].join(' ');
   // one line that tells why the map does not follow the mobsim now
   const written = keys.includes(`it.${log.iteration}`) || keys.includes(`live.${log.iteration}`);
   $('hint').textContent = !alive || written ? ''
@@ -601,10 +651,10 @@ async function showLink(i) {
     ${net.pt[i] ? '<p class="note">For public transport only. In a PT pseudo-network this is a straight line between two stops, not a road.</p>' : ''}<dl>
     <dt>Length</dt><dd>${num(net.len[i])} m</dd>
     <dt>Free speed</dt><dd>${num(net.fs[i] * 3.6)} km/h</dd>
-    <dt>Capacity</dt><dd>${num(net.cap[i])} veh/h</dd>
+    <dt>Capacity</dt><dd>${net.out[i] ? 'No limit (outside the simulated area)' : `${num(net.cap[i])} veh/h`}</dd>
     <dt>Lanes</dt><dd>${num(net.lanes[i], 1)}</dd></dl>
-    <h2>Flow, veh/h</h2><div class="chart" id="c-flow"></div>
-    <h2>Speed, km/h</h2><div class="chart" id="c-speed"></div>`;
+    ${S.src ? `<h2>Flow, veh/h</h2><div class="chart" id="c-flow"></div>
+    <h2>Speed, km/h</h2><div class="chart" id="c-speed"></div>` : ''}`;
   if (!S.src) return;
   let d;
   try { d = await api(`/api/link?src=${encodeURIComponent(S.src)}&i=${i}`); } catch (e) { return; }

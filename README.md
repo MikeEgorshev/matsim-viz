@@ -60,6 +60,10 @@ given path to a depth of 5 directories. It also finds the runs that start later.
   also shows the sample size, the number of events files and the time of the last log line.
   The most recent work is first. The filter field searches in the scenario paths (the `/` key puts the cursor
   in the field). Click a card to open the map.
+- **Runs without events.** A run with `controller.writeEventsInterval=0` writes no events
+  file. Its card has a dashed border and the label "No events". Its page shows the network
+  and the "Run progress" panel, but no vehicles. The "With events only" check box hides
+  these runs.
 - **Map page.** The "Scenario" list changes the scenario. The button on the left of the title
   goes back to the main menu.
 - With one scenario, the page opens the map directly.
@@ -77,6 +81,7 @@ file share one loaded network.
 | `output_config.xml` | Sample size, last iteration, coordinate system. |
 | `logfile.log` | State of the run, iteration, phase. |
 | `scorestats`, `modestats`, `stopwatch` (`.csv` or `.txt`) | Charts of the "Run progress" panel. |
+| `viz_area.geojson` | Boundary of the simulated area. Optional. |
 
 - A run id before the file name is permitted (`<runId>.output_events.xml.gz`). The published
   outputs of the open scenarios have this form.
@@ -93,6 +98,13 @@ file share one loaded network.
   the right shows how many vehicles of this class are on the network now. Pale long straight
   lines are PT-only links. If the transit routes use a PT pseudo-network, these lines connect
   adjacent stops and are not roads. Buses on these links do not see road traffic.
+- **Subarea runs.** In a cut-out (subarea) run, the links outside the simulated area have a
+  capacity of 1,000,000 veh/h or more. The visualizer uses this capacity to find the area,
+  and the map opens on it. In the link details, the capacity of an outside link is "No limit".
+- **Area boundary.** If the run output directory contains `viz_area.geojson`, the map shows
+  its outline as a white line and opens on it. The file is a GeoJSON polygon in longitude
+  and latitude (WGS84), for example the boundary of a subarea. Write only the outer ring:
+  the map also draws the holes of a polygon.
 - **"Color shows"**: one layer at a time.
   - *"Vehicles"*: the point color shows the vehicle class. The network has a neutral color.
   - *"Speed"*: the link color shows the ratio of the average traversal speed to the free

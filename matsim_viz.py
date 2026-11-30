@@ -72,6 +72,8 @@ RUN_MARKS = ("logfile.log", "output_config.xml", "output_events.xml.gz", "output
 # a link with only these modes is for public transport only (pt2matsim and GTFS converters use these names)
 PT_MODES = {"pt", "bus", "rail", "tram", "subway", "metro", "train", "light_rail", "ferry", "funicular",
             "gondola", "cable_car", "monorail", "trolleybus", "artificial", "stopFacilityLink"}
+OPEN_CAP = 1e6  # veh/h: a subarea (cut-out) network gives this capacity or more to the links outside the simulated area
+AREA_FILE = "viz_area.geojson"  # optional file in a run directory: the boundary of the simulated area (GeoJSON, WGS84)
 ZSTD_HELP = ("This run uses zstd compression (.zst). Python 3.14, or the package zstandard, is necessary "
              "(pip install zstandard).")
 
@@ -214,7 +216,8 @@ def load_network(path: Path, crs: str | None, crs_fallback: str | None) -> tuple
             elif tag == "link":
                 links.append((el.get("id"), el.get("from"), el.get("to"), round(float(el.get("length")), 1),
                               round(float(el.get("freespeed")), 2),
-                              round(float(el.get("capacity")) * 3600.0 / capperiod, 1),
+                              # a cut-out can write "Infinity", which is not valid JSON for the browser
+                              round(min(float(el.get("capacity")) * 3600.0 / capperiod, 1e9), 1),
                               float(el.get("permlanes", 1)),
                               1 if set(el.get("modes", "car").split(",")) <= PT_MODES else 0))
                 el.clear()
@@ -240,6 +243,7 @@ def load_network(path: Path, crs: str | None, crs_fallback: str | None) -> tuple
         "x1": [ll[r[2]][0] for r in links], "y1": [ll[r[2]][1] for r in links],
         "len": [r[3] for r in links], "fs": [r[4] for r in links], "cap": [r[5] for r in links],
         "lanes": [r[6] for r in links], "pt": [r[7] for r in links],
+        "out": [1 if r[5] >= OPEN_CAP else 0 for r in links],
     }
     index = {s.encode("utf-8"): i for i, s in enumerate(ids)}
     crc = zlib.crc32("\n".join(ids).encode("utf-8"))
@@ -707,6 +711,20 @@ class Viz:
         self._live = (f"live.{d.name[3:]}", d, meta)
         return self._live
 
+    def area(self) -> dict | None:
+        """Boundary of the simulated area for the map outline: the GeoJSON object in AREA_FILE, if the run has the file."""
+        f = self.run / AREA_FILE
+        try:
+            g = json.loads(f.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            g = None
+        if isinstance(g, dict) and "type" in g:
+            return g
+        print(f"{f} is not used: the file is not a GeoJSON object", flush=True)
+        return None
+
     def sources(self) -> dict[str, Path]:
         """Sources: the events files by iteration, the final file, and the live recording (the last one)."""
         out = events_files(self.run)
@@ -973,7 +991,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"id": rid, "name": viz.run.name, "path": str(viz.run), "cfg": {
                     k: viz.cfg.get(k, "") for k in (
                         "qsim.flowCapacityFactor", "qsim.storageCapacityFactor",
-                        "controller.lastIteration", "controller.writeEventsInterval")}})
+                        "controller.lastIteration", "controller.writeEventsInterval")}, "area": viz.area()})
             elif u.path == "/api/network":
                 self._send(viz.net_json, gz=True)
             elif u.path == "/api/status":

@@ -155,6 +155,14 @@ def main() -> int:
                          f'{net["x0"][AB]}, {net["y0"][AB]}'))
     results.append(check("network: capacity for each hour, flag \"PT only\"",
                          net["cap"] == [900.0, 1800.0, 3600.0] and net["pt"] == [1, 0, 0], str((net["cap"], net["pt"]))))
+    results.append(check("network: no link is outside a simulated area", net["out"] == [0, 0, 0], str(net["out"])))
+    # a subarea (cut-out) network: the capacity outside the simulated area has no limit, also "Infinity"
+    sub = tmp / "sub.network.xml"
+    sub.write_text(NETWORK.replace('capacity="3600"', 'capacity="1000000"').replace('capacity="900"', 'capacity="Infinity"'),
+                   encoding="utf-8")
+    snet = json.loads(gzip.decompress(mv.load_network(sub, None, None)[1]))
+    results.append(check("subarea network: links outside the area are marked, an infinite capacity becomes a number",
+                         snet["out"] == [1, 0, 1] and snet["cap"][0] == 1e9, str((snet["out"], snet["cap"]))))
 
     # --- full parse of the events ---
     cache = tmp / "cache" / "full"
@@ -238,6 +246,9 @@ def main() -> int:
     (pub / "demo.stopwatch.txt").write_text(
         "Iteration\tBEGIN iteration\tEND iteration\t\tmobsim\titeration\n0\t10:00:00\t10:02:00\t\t00:01:00\t00:02:00\n", encoding="utf-8")
     shutil.copytree(pub, proj / "published" / "demo2")  # a second run of the same scenario: an equal network file
+    area = {"type": "Polygon", "coordinates": [[[76.84, 43.24], [76.86, 43.24], [76.85, 43.26], [76.84, 43.24]]]}
+    (pub / mv.AREA_FILE).write_text(json.dumps(area), encoding="utf-8")
+    (proj / "published" / "demo2" / mv.AREA_FILE).write_text("[1, 2]", encoding="utf-8")  # JSON, but not GeoJSON
     (proj / "broken").mkdir()
     (proj / "broken" / "logfile.log").write_text("no command line\n", encoding="utf-8")  # a run without input
 
@@ -259,6 +270,9 @@ def main() -> int:
                          and pst["stopwatch"] == [{"it": 0, "s": 120.0, "mobsim": 60.0, "replanning": 0.0}], str(pst)[:400]))
     results.append(check("scenario list: runs with an equal network file share one parsed network",
                          hub.open(PUB + "2").link_index is pv.link_index and len(hub.nets) == 1, str(len(hub.nets))))
+    results.append(check("area boundary: the GeoJSON of the run directory, nothing for a file that is not GeoJSON",
+                         pv.area() == area and hub.open(PUB + "2").area() is None and hub.open(SEED).area() is None,
+                         str(pv.area())))
     try:
         hub.open("broken")
         broken = ""
