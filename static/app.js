@@ -26,9 +26,11 @@ const CLASSES = [
 const classOf = (kind) => (kind === 'car' ? 0 : kind === 'pt' ? 1 : /^(truck|freight|hgv)/.test(kind) ? 2 : 3);
 // the order of the modes sets the color of a series: the color belongs to the mode, not to its position in the table
 const MODES = {car: 'car', pt: 'PT', truck: 'truck', taxi: 'taxi', ride: 'car passenger', walk: 'walk', bike: 'bike'};
-const INK = [240, 239, 236], NEUTRAL = [137, 135, 129];
+const INK = [240, 239, 236];
+// the network itself: light and nearly opaque, so that it stands out from the roads of the base map
+const LINK = [196, 194, 186], LINK_A = 185, LINK_PALE_A = 70;
 const SPEED = [  // traffic state: the ratio of the speed to the free speed
-  {min: 0.7, name: 'Free flow: 70 % of free speed or more', rgb: NEUTRAL},
+  {min: 0.7, name: 'Free flow: 70 % of free speed or more', rgb: LINK},
   {min: 0.5, name: 'Slow: 50-70 %', rgb: [250, 178, 25]},
   {min: 0.3, name: 'Heavy: 30-50 %', rgb: [236, 131, 90]},
   {min: 0, name: 'Congested: less than 30 %', rgb: [208, 59, 59]},
@@ -431,19 +433,19 @@ function paintLinks() {
   const hours = S.meta ? S.meta.bin_s / 3600 : 0.25;
   for (let i = 0; i < n; i++) {
     // a link without cars (a direction closed for cars, a footpath, a rail link) is pale, as a link for PT only
-    let rgb = NEUTRAL, a = net.pt[i] || (net.nocar && net.nocar[i]) ? 30 : 90, w = 1;
+    let rgb = LINK, a = net.pt[i] || (net.nocar && net.nocar[i]) ? LINK_PALE_A : LINK_A, w = 1;
     if (B) {
       const flow = (B[i] / S.sample + B[n + i]) / hours;  // veh/h scaled to the full population; PT vehicles are not scaled
-      w = flow > 0 ? Math.min(7, 1 + Math.sqrt(flow) / 18) : 0.6;
-      a = flow > 0 ? 230 : 40;
+      w = flow > 0 ? Math.min(7, 1 + Math.sqrt(flow) / 18) : 0.8;
+      a = flow > 0 ? 240 : LINK_PALE_A;
       if (S.mode === 'volume') {
         const c = FLOW.find((f) => flow >= f.min);
-        if (c) rgb = c.rgb; else a = 60;
+        if (c) rgb = c.rgb; else a = 110;
       } else if (B[2 * n + i]) {
         const tt = B[3 * n + i] / B[2 * n + i];
         const ratio = tt - TT0[i] < 2 ? 1 : TT0[i] / tt;  // a delay of less than two seconds gets no color
         rgb = SPEED.find((s) => ratio >= s.min).rgb;
-        if (rgb === NEUTRAL) a = 110;
+        if (rgb === LINK) a = 160;
       }
     }
     LCOL[4 * i] = rgb[0]; LCOL[4 * i + 1] = rgb[1]; LCOL[4 * i + 2] = rgb[2]; LCOL[4 * i + 3] = a;

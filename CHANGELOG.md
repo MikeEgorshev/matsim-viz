@@ -16,6 +16,8 @@
 - Link shapes: the optional file `viz_link_shapes.csv.gz` ("link;points") gives the bend points
   of links. Links closed for cars are pale.
 - The test network and the `--crs` examples use the zone EPSG:32633.
+- Links have more contrast on the map. The network is light gray and almost opaque, so that it
+  stands out from the roads of the base map. Transit links and links closed for cars stay pale.
 
 ## 0.1.0 (2026-11-25)
 
