@@ -29,7 +29,7 @@ import matsim_viz as mv  # noqa: E402
 NETWORK = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v2.dtd">
 <network>
-  <attributes><attribute name="coordinateReferenceSystem" class="java.lang.String">EPSG:32643</attribute></attributes>
+  <attributes><attribute name="coordinateReferenceSystem" class="java.lang.String">EPSG:32633</attribute></attributes>
   <nodes>
     <node id="a" x="650000" y="4790000"/><node id="b" x="650500" y="4790000"/><node id="c" x="651000" y="4790000"/>
   </nodes>
@@ -121,7 +121,7 @@ def main() -> int:
     (proj / "scenarios").mkdir()
     (proj / "scenarios" / "net.xml").write_text(NETWORK, encoding="utf-8")
     (proj / "scenarios" / "config.xml").write_text(
-        '<config><module name="global"><param name="coordinateSystem" value="EPSG:32643"/></module>'
+        '<config><module name="global"><param name="coordinateSystem" value="EPSG:32633"/></module>'
         '<module name="network"><param name="inputNetworkFile" value="net.xml"/></module>'
         '<module name="qsim"><param name="flowCapacityFactor" value="0.1"/></module>'
         '<module name="controler"><param name="lastIteration" value="40"/></module></config>', encoding="utf-8")
@@ -151,11 +151,12 @@ def main() -> int:
     net = json.loads(gzip.decompress(net_json))
     results.append(check("network: three links in id order, \"&\" is not escaped",
                          list(link_index) == [b"A&B", b"ab", b"bc"], str(list(link_index))))
-    results.append(check("network: coordinates in WGS84", abs(net["x0"][AB] - 76.848) < 0.01 and abs(net["y0"][AB] - 43.25) < 0.01,
+    results.append(check("network: coordinates in WGS84", abs(net["x0"][AB] - 16.848) < 0.01 and abs(net["y0"][AB] - 43.25) < 0.01,
                          f'{net["x0"][AB]}, {net["y0"][AB]}'))
     results.append(check("network: capacity for each hour, flag \"PT only\"",
                          net["cap"] == [900.0, 1800.0, 3600.0] and net["pt"] == [1, 0, 0], str((net["cap"], net["pt"]))))
     results.append(check("network: no link is outside a simulated area", net["out"] == [0, 0, 0], str(net["out"])))
+    results.append(check("network: flag \"no car\" for the link of PT only", net["nocar"] == [1, 0, 0], str(net["nocar"])))
     # a subarea (cut-out) network: the capacity outside the simulated area has no limit, also "Infinity"
     sub = tmp / "sub.network.xml"
     sub.write_text(NETWORK.replace('capacity="3600"', 'capacity="1000000"').replace('capacity="900"', 'capacity="Infinity"'),
@@ -163,6 +164,55 @@ def main() -> int:
     snet = json.loads(gzip.decompress(mv.load_network(sub, None, None)[1]))
     results.append(check("subarea network: links outside the area are marked, an infinite capacity becomes a number",
                          snet["out"] == [1, 0, 1] and snet["cap"][0] == 1e9, str((snet["out"], snet["cap"]))))
+    results.append(check("network without expanded intersections: no turn links", net["turn"] == {"i": [], "a": [], "b": [], "d": []},
+                         str(net["turn"])))
+    # an expanded intersection x: ports 8 m from the center and 2 m to the side; the drawing moves them to the link
+    # axis, and the turn link from the "in" port to the "out" port knows its approach link and its exit link
+    nodes = {"w": (649900.0, 4790000.0), "e": (650100.0, 4790000.0),
+             "x.in.we": (649992.0, 4789998.0), "x.out.xe": (650008.0, 4790002.0)}
+    xlinks = [("we", "w", "x.in.we"), ("xe", "x.out.xe", "e"), ("we:xe", "x.in.we", "x.out.xe")]
+    turns = mv.expanded_view(nodes, xlinks)
+    near = lambda p, q: abs(p[0] - q[0]) < 1e-6 and abs(p[1] - q[1]) < 1e-6
+    # a shape of the approach "we": the port goes to the line toward the bend point next to the intersection; a bend point
+    # closer to the center than the port goes away
+    nodes2 = {"w": (649900.0, 4790000.0), "e": (650100.0, 4790000.0),
+              "x.in.we": (649992.0, 4789998.0), "x.out.xe": (650008.0, 4790002.0)}
+    shp = {"we": [(649950.0, 4790050.0), (649996.0, 4790001.0)]}
+    mv.expanded_view(nodes2, xlinks, shp)
+    px, py = nodes2["x.in.we"]
+    results.append(check("expanded intersection with a link shape: the port on the line to the bend point, near points removed",
+                         abs((px - 650000.0) * 50 - (py - 4790000.0) * -50) < 1e-6 and shp["we"] == [(649950.0, 4790050.0)],
+                         str((nodes2["x.in.we"], shp))))
+    shp_file = tmp / "net_shapes.csv.gz"
+    shp_file.write_bytes(gzip.compress("link;points\nab;650250.00 4790100.00\n".encode("utf-8")))
+    snet2 = json.loads(gzip.decompress(mv.load_network(network, None, cfg.get("global.coordinateSystem"), shp_file)[1]))
+    results.append(check("network with a shapes file: the bend points of a link come in WGS84",
+                         snet2["shape"]["i"] == [AB] and snet2["shape"]["n"] == [1] and 16.0 < snet2["shape"]["x"][0] < 18.0,
+                         str(snet2["shape"])))
+    r = 68 ** 0.5  # the port keeps its distance from the center
+    results.append(check("expanded intersection: ports on the link axis, the turn knows its approach and exit",
+                         near(nodes["x.in.we"], (650000.0 - r, 4790000.0)) and near(nodes["x.out.xe"], (650000.0 + r, 4790000.0))
+                         and turns == {"we:xe": ("we", "xe")}, str((nodes, turns))))
+    # a loop ramp: the far node of "we" is east, but its shape comes from the north; the builder put the port toward the
+    # far node (east, the exit side). The drawing puts it on the north, where the link really arrives
+    nodes3 = {"w": (650100.0, 4789900.0), "e": (649900.0, 4790000.0),
+              "x.in.we": (650008.0, 4789998.0), "x.out.xe": (649992.0, 4790002.0)}
+    mv.expanded_view(nodes3, xlinks, {"we": [(650000.0, 4790060.0)]})
+    xnet = tmp / "x.network.xml"
+    xnet.write_text(NETWORK.replace(
+        '<node id="c" x="651000" y="4790000"/>',
+        '<node id="c" x="651000" y="4790000"/><node id="b.in.ab" x="650492" y="4789998"/>'
+        '<node id="b.out.bc" x="650508" y="4790002"/>').replace(
+        'from="a" to="b" length="500"', 'from="a" to="b.in.ab" length="500"').replace(
+        'from="b" to="c"', 'from="b.out.bc" to="c"').replace(
+        '</links>', '<link id="ab:bc" from="b.in.ab" to="b.out.bc" length="1" freespeed="0.08" capacity="1800" '
+        'permlanes="1" modes="car"><attributes><attribute name="t0prt_s" class="java.lang.Double">12.40</attribute>'
+        '</attributes></link></links>'), encoding="utf-8")
+    xj = json.loads(gzip.decompress(mv.load_network(xnet, None, None)[1]))
+    results.append(check("expanded network: the turn link has the node delay from its attribute",
+                         xj["turn"]["d"] == [12.4] and xj["ids"][xj["turn"]["i"][0]] == "ab:bc", str(xj["turn"])))
+    results.append(check("expanded intersection, loop ramp: the port goes to the side where the shape arrives",
+                         near(nodes3["x.in.we"], (650000.0, 4790000.0 + r)), str(nodes3["x.in.we"])))
 
     # --- full parse of the events ---
     cache = tmp / "cache" / "full"
@@ -246,7 +296,7 @@ def main() -> int:
     (pub / "demo.stopwatch.txt").write_text(
         "Iteration\tBEGIN iteration\tEND iteration\t\tmobsim\titeration\n0\t10:00:00\t10:02:00\t\t00:01:00\t00:02:00\n", encoding="utf-8")
     shutil.copytree(pub, proj / "published" / "demo2")  # a second run of the same scenario: an equal network file
-    area = {"type": "Polygon", "coordinates": [[[76.84, 43.24], [76.86, 43.24], [76.85, 43.26], [76.84, 43.24]]]}
+    area = {"type": "Polygon", "coordinates": [[[16.84, 43.24], [16.86, 43.24], [16.85, 43.26], [16.84, 43.24]]]}
     (pub / mv.AREA_FILE).write_text(json.dumps(area), encoding="utf-8")
     (proj / "published" / "demo2" / mv.AREA_FILE).write_text("[1, 2]", encoding="utf-8")  # JSON, but not GeoJSON
     (proj / "broken").mkdir()

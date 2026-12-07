@@ -10,6 +10,12 @@
 - The map shows the outline of the area boundary from the optional file `viz_area.geojson` in
   the run output directory.
 - Fix: a network with the capacity "Infinity" gave JSON that the browser cannot read.
+- Expanded intersections (ports "<node>.in.<link>" and "<node>.out.<link>"): the map draws each
+  turn link as a curve from the approach link to the exit link. Labels show the node delay of a
+  turn (link attribute `node_delay_s` or `t0prt_s`) and the queue wait before an intersection.
+- Link shapes: the optional file `viz_link_shapes.csv.gz` ("link;points") gives the bend points
+  of links. Links closed for cars are pale.
+- The test network and the `--crs` examples use the zone EPSG:32633.
 
 ## 0.1.0 (2026-11-25)
 

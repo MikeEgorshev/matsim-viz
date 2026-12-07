@@ -82,6 +82,7 @@ file share one loaded network.
 | `logfile.log` | State of the run, iteration, phase. |
 | `scorestats`, `modestats`, `stopwatch` (`.csv` or `.txt`) | Charts of the "Run progress" panel. |
 | `viz_area.geojson` | Boundary of the simulated area. Optional. |
+| `viz_link_shapes.csv.gz` | Bend points of links: `link;points`, points `x y,x y` in the network coordinates, without the link ends. Optional. |
 
 - A run id before the file name is permitted (`<runId>.output_events.xml.gz`). The published
   outputs of the open scenarios have this form.

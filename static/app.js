@@ -48,6 +48,14 @@ const S = {
   R: null, shown: 0, counts: [0, 0, 0, 0],  // chunk of the last frame, vehicles in the frame, vehicles by class
 };
 let map, overlay, SRC, TGT, DX, DY, FFT, TT0, QSTEP, QCNT, LCOL, LW, POS, COL, RAD, PICK, KCLASS = [];
+// Turn links of expanded intersections: a curve from SRC to TGT with the control point CX, CY (NaN: a straight link).
+// The curve is drawn with TURN_SEG segments; TLTGT is the target of the straight-link layer, where a turn has length zero.
+const TURN_SEG = 8;
+let CX, CY, TLTGT, TSRC, TTGT, TCOL, TW, TOF, TD, APPR;
+const LABEL_ZOOM = 16.5, LABEL_MAX = 3000;  // node delay labels: from this zoom, at most this number in the view
+// Links with a shape (bend points): the offset polyline SHP from the point SHS (-1: no shape), SHC points, SHCUM length
+// along it; the segments SSRC, STGT of their layer, with the link SOF of each segment.
+let SHS, SHC, SHP, SHCUM, SSRC, STGT, SCOL, SW, SOF;
 
 // --------------------------------------------------------------------- start
 
@@ -107,6 +115,7 @@ async function start() {
   overlay = new deck.MapboxOverlay({layers: [], pickingRadius: 6});  // a link is one pixel wide: a click needs a tolerance
   map.addControl(overlay);
   map.on('zoom', () => { S.dirty = true; });
+  map.on('moveend', () => { S.dirty = true; });  // the node delay labels follow the view
 
   paintLinks();
   bindUi();
@@ -227,22 +236,180 @@ function prepareNetwork(net) {
   QCNT = new Uint16Array(n); LCOL = new Uint8Array(4 * n); LW = new Float32Array(n);
   // a subarea (cut-out) run: the number of links in the simulated area; the map opens on this area
   S.area = net.out.includes(1) ? net.out.filter((v) => !v).length : 0;
-  let x0 = 180, y0 = 90, x1 = -180, y1 = -90;
+  const sh = net.shape || {i: [], n: [], x: [], y: []}, raw = new Int32Array(n).fill(-1), rawN = new Uint16Array(n);
+  SHS = new Int32Array(n).fill(-1); SHC = new Uint16Array(n);
+  for (let k = 0, o = 0; k < sh.i.length; o += sh.n[k], k++) { raw[sh.i[k]] = o; rawN[sh.i[k]] = sh.n[k]; }
+  SHP = new Float64Array(2 * (sh.x.length + 2 * sh.i.length)); SHCUM = new Float32Array(sh.x.length + 2 * sh.i.length);
+  let x0 = 180, y0 = 90, x1 = -180, y1 = -90, top = 0;
   for (let i = 0; i < n; i++) {
     const ax = net.x0[i], ay = net.y0[i], bx = net.x1[i], by = net.y1[i];
     const kx = 111320 * Math.cos((ay + by) * Math.PI / 360), ky = 110540;
+    if (raw[i] >= 0) {  // a link with a shape: an offset polyline through its bend points
+      const m = rawN[i];
+      top = shapeLine(i, [[ax, ay], ...Array.from({length: m}, (_, j) => [sh.x[raw[i] + j], sh.y[raw[i] + j]]), [bx, by]], kx, ky, top);
+      DX[i] = bx - ax; DY[i] = by - ay;
+    } else {
     let ux = (bx - ax) * kx, uy = (by - ay) * ky;
     const len = Math.hypot(ux, uy) || 1;
     ux /= len; uy /= len;
     const ox = OFFSET_M * uy / kx, oy = -OFFSET_M * ux / ky;  // right normal
     SRC[2 * i] = ax + ox; SRC[2 * i + 1] = ay + oy; TGT[2 * i] = bx + ox; TGT[2 * i + 1] = by + oy;
     DX[i] = bx - ax; DY[i] = by - ay;
+    }
     FFT[i] = Math.max(1, net.len[i] / net.fs[i]);
     TT0[i] = Math.floor(net.len[i] / net.fs[i]) + 1;  // QSim cannot traverse a link faster: its time step is one second
     QSTEP[i] = net.cell / (net.lanes[i] * S.storage) / Math.max(1, net.len[i]);
     if (!net.pt[i] && !(S.area && net.out[i])) { x0 = Math.min(x0, ax, bx); x1 = Math.max(x1, ax, bx); y0 = Math.min(y0, ay, by); y1 = Math.max(y1, ay, by); }
   }
   S.bounds = [[x0, y0], [x1, y1]];
+  prepareTurns(net);
+  prepareShapes();
+}
+
+// Polyline of link i shifted OFFSET_M to the right (a miter at each bend), written to SHP from the point index top.
+// SRC and TGT of the link become its first and last points; SHCUM is the length along the polyline, m.
+function shapeLine(i, pts, kx, ky, top) {
+  const m = pts.length, X = pts.map((p) => (p[0] - pts[0][0]) * kx), Y = pts.map((p) => (p[1] - pts[0][1]) * ky);
+  const nx = [], ny = [];
+  for (let j = 0; j < m - 1; j++) {   // right normal of each segment; a segment of length zero takes the previous one
+    const dx = X[j + 1] - X[j], dy = Y[j + 1] - Y[j], d = Math.hypot(dx, dy);
+    nx.push(d ? dy / d : (nx[j - 1] ?? 0)); ny.push(d ? -dx / d : (ny[j - 1] ?? 0));
+  }
+  SHS[i] = top; SHC[i] = m;
+  let px = 0, py = 0, cum = 0;
+  for (let j = 0; j < m; j++) {
+    let ax = nx[Math.min(j, m - 2)], ay = ny[Math.min(j, m - 2)];
+    if (j > 0 && j < m - 1) {   // the bisector of the two normals, longer at a sharp bend (at most two offsets)
+      const sx = nx[j - 1] + nx[j], sy = ny[j - 1] + ny[j], s = Math.hypot(sx, sy);
+      if (s > 1e-6) {
+        const bx = sx / s, by = sy / s, c = Math.max(0.5, bx * nx[j] + by * ny[j]);
+        ax = bx / c; ay = by / c;
+      }
+    }
+    const x = X[j] + OFFSET_M * ax, y = Y[j] + OFFSET_M * ay;
+    if (j) cum += Math.hypot(x - px, y - py);
+    px = x; py = y;
+    SHP[2 * (top + j)] = pts[0][0] + x / kx; SHP[2 * (top + j) + 1] = pts[0][1] + y / ky; SHCUM[top + j] = cum;
+  }
+  SRC[2 * i] = SHP[2 * top]; SRC[2 * i + 1] = SHP[2 * top + 1];
+  TGT[2 * i] = SHP[2 * (top + m - 1)]; TGT[2 * i + 1] = SHP[2 * (top + m - 1) + 1];
+  return top + m;
+}
+
+// Point of link l with a shape at the fraction f of its drawn length.
+function shapeAt(l, f) {
+  const s = SHS[l], m = SHC[l], want = f * SHCUM[s + m - 1];
+  let j = 1;
+  while (j < m - 1 && SHCUM[s + j] < want) j++;
+  const a = SHCUM[s + j - 1], b = SHCUM[s + j], g = b > a ? (want - a) / (b - a) : 0;
+  return [SHP[2 * (s + j - 1)] + (SHP[2 * (s + j)] - SHP[2 * (s + j - 1)]) * g,
+          SHP[2 * (s + j - 1) + 1] + (SHP[2 * (s + j) + 1] - SHP[2 * (s + j - 1) + 1]) * g];
+}
+
+// Direction of link i at its end (last = true) or start, in meters: the end segment of its shape, or the chord.
+function linkDir(i, last, kx, ky) {
+  let x = DX[i] * kx, y = DY[i] * ky;
+  if (SHS[i] >= 0) {
+    const s = SHS[i], m = SHC[i], j = last ? s + m - 2 : s;
+    x = (SHP[2 * (j + 1)] - SHP[2 * j]) * kx; y = (SHP[2 * (j + 1) + 1] - SHP[2 * j + 1]) * ky;
+  }
+  const d = Math.hypot(x, y) || 1;
+  return [x / d, y / d];
+}
+
+// Segments of the links with a shape; in the layer of straight links these links have length zero.
+function prepareShapes() {
+  let ns = 0;
+  for (let i = 0; i < S.n; i++) if (SHS[i] >= 0) ns += SHC[i] - 1;
+  SSRC = new Float64Array(2 * ns); STGT = new Float64Array(2 * ns); SCOL = new Uint8Array(4 * ns); SW = new Float32Array(ns);
+  SOF = new Uint32Array(ns);
+  for (let i = 0, k = 0; i < S.n; i++) {
+    if (SHS[i] < 0) continue;
+    TLTGT[2 * i] = SRC[2 * i]; TLTGT[2 * i + 1] = SRC[2 * i + 1];
+    for (let j = SHS[i]; j < SHS[i] + SHC[i] - 1; j++, k++) {
+      SSRC[2 * k] = SHP[2 * j]; SSRC[2 * k + 1] = SHP[2 * j + 1]; STGT[2 * k] = SHP[2 * j + 2]; STGT[2 * k + 1] = SHP[2 * j + 3];
+      SOF[k] = i;
+    }
+  }
+}
+
+// Point of the quadratic curve of turn link l at the fraction f.
+function curveAt(l, f) {
+  const g = 1 - f, a = g * g, b = 2 * g * f, c = f * f;
+  return [a * SRC[2 * l] + b * CX[l] + c * TGT[2 * l], a * SRC[2 * l + 1] + b * CY[l] + c * TGT[2 * l + 1]];
+}
+
+// Control point of a turn curve from the end Pa of the approach (direction da) to the start Pb of the exit (direction db),
+// in meters around Pa: the crossing of the two lines, so that the curve is tangent to both links. Nearly parallel lines
+// (straight on), a crossing behind the approach end or far away: the middle of Pa and Pb; a U-turn bulges forward.
+function turnControl(ax, ay, dax, day, bx, by, dbx, dby) {
+  const gx = bx - ax, gy = by - ay, gap = Math.hypot(gx, gy), cross = dax * dby - day * dbx;
+  if (Math.abs(cross) > 0.17) {
+    const s = (gx * dby - gy * dbx) / cross, t = (gx * day - gy * dax) / cross;
+    // the crossing must be ahead of the approach end and behind the exit start, else the curve makes a hook
+    if (s > 0 && t < 0 && s < 3 * gap + 10) return [ax + s * dax, ay + s * day];
+  }
+  const dot = dax * dbx + day * dby;
+  const bulge = 0.6 * gap;  // a U-turn: a short round loop forward, not a spike
+  return dot < -0.5 ? [ax + gx / 2 + dax * bulge, ay + gy / 2 + day * bulge] : [ax + gx / 2, ay + gy / 2];
+}
+
+// Curves of the turn links: from the end of the approach link to the start of the exit link (both with their offset).
+function prepareTurns(net) {
+  const n = S.n, t = net.turn || {i: [], a: [], b: []}, nt = t.i.length;
+  CX = new Float64Array(n).fill(NaN); CY = new Float64Array(n).fill(NaN);
+  TD = new Float32Array(n).fill(-1); APPR = new Uint8Array(n);  // node delay of a turn link, s; an approach link
+  TLTGT = Float64Array.from(TGT);
+  TSRC = new Float64Array(2 * TURN_SEG * nt); TTGT = new Float64Array(2 * TURN_SEG * nt);
+  TCOL = new Uint8Array(4 * TURN_SEG * nt); TW = new Float32Array(TURN_SEG * nt); TOF = new Uint32Array(TURN_SEG * nt);
+  for (let k = 0; k < nt; k++) {
+    const l = t.i[k], a = t.a[k], b = t.b[k];
+    if (t.d) TD[l] = t.d[k];
+    APPR[a] = 1;
+    const ax = TGT[2 * a], ay = TGT[2 * a + 1], bx = SRC[2 * b], by = SRC[2 * b + 1];
+    const kx = 111320 * Math.cos(ay * Math.PI / 180), ky = 110540;
+    const [dax, day] = linkDir(a, true, kx, ky), [dbx, dby] = linkDir(b, false, kx, ky);
+    const [cx, cy] = turnControl(0, 0, dax, day, (bx - ax) * kx, (by - ay) * ky, dbx, dby);
+    SRC[2 * l] = ax; SRC[2 * l + 1] = ay; TGT[2 * l] = bx; TGT[2 * l + 1] = by;
+    DX[l] = bx - ax; DY[l] = by - ay;
+    CX[l] = ax + cx / kx; CY[l] = ay + cy / ky;
+    TLTGT[2 * l] = ax; TLTGT[2 * l + 1] = ay;
+    let p = curveAt(l, 0);
+    for (let s = 0; s < TURN_SEG; s++) {
+      const q = curveAt(l, (s + 1) / TURN_SEG), j = k * TURN_SEG + s;
+      TSRC[2 * j] = p[0]; TSRC[2 * j + 1] = p[1]; TTGT[2 * j] = q[0]; TTGT[2 * j + 1] = q[1];
+      TOF[j] = l;
+      p = q;
+    }
+  }
+}
+
+// Labels of the node delay in the view. A turn link: the node delay from the network attributes (the turn time of the
+// macro model), and its mean time in the selected interval if that is longer. An approach link: the mean time over its
+// free time in the interval, that is, the wait in the queue before the intersection. The list changes only with its key.
+function delayLabels() {
+  const b = map.getBounds(), B = S.mode === 'kind' ? null : S.bins.get(S.bin), n = S.n;
+  const key = `${b.toArray().flat().map((v) => v.toFixed(4))}|${S.mode}|${S.bin}|${!!B}`;
+  if (key === S.labelKey) return S.labels;
+  const inView = (p) => p[0] >= b.getWest() && p[0] <= b.getEast() && p[1] >= b.getSouth() && p[1] <= b.getNorth();
+  const mean = (i) => (B && B[2 * n + i] ? B[3 * n + i] / B[2 * n + i] : -1);
+  const out = [];
+  for (let l = 0; l < n && out.length < LABEL_MAX; l++) {
+    if (TD[l] >= 2) {  // a shorter node delay does not stop a vehicle that you can see
+      const p = curveAt(l, 0.5);
+      if (!inView(p)) continue;
+      const tt = mean(l), late = tt > TT0[l] + 2;
+      out.push({p, s: late ? `${Math.round(TD[l])} s, now ${Math.round(tt)} s` : `${Math.round(TD[l])} s`,
+        c: late ? [255, 166, 77, 255] : [200, 198, 192, 230], w: Math.min(999, late ? 300 + tt : TD[l])});
+    } else if (APPR[l] && B) {
+      const wait = mean(l) - TT0[l];
+      if (wait < 3) continue;
+      const p = SHS[l] >= 0 ? shapeAt(l, 0.85) : [SRC[2 * l] + DX[l] * 0.85, SRC[2 * l + 1] + DY[l] * 0.85];
+      if (inView(p)) out.push({p, s: `wait ${Math.round(wait)} s`, c: [255, 110, 90, 255], w: Math.min(999, 600 + wait)});
+    }
+  }
+  S.labelKey = key; S.labels = out;
+  return out;
 }
 
 // Corners of all coordinates of a GeoJSON object (FeatureCollection, Feature or geometry), or null.
@@ -263,7 +430,8 @@ function paintLinks() {
   const n = S.n, net = S.net, B = S.mode === 'kind' ? null : S.bins.get(S.bin);
   const hours = S.meta ? S.meta.bin_s / 3600 : 0.25;
   for (let i = 0; i < n; i++) {
-    let rgb = NEUTRAL, a = net.pt[i] ? 30 : 90, w = 1;
+    // a link without cars (a direction closed for cars, a footpath, a rail link) is pale, as a link for PT only
+    let rgb = NEUTRAL, a = net.pt[i] || (net.nocar && net.nocar[i]) ? 30 : 90, w = 1;
     if (B) {
       const flow = (B[i] / S.sample + B[n + i]) / hours;  // veh/h scaled to the full population; PT vehicles are not scaled
       w = flow > 0 ? Math.min(7, 1 + Math.sqrt(flow) / 18) : 0.6;
@@ -282,8 +450,24 @@ function paintLinks() {
     LW[i] = w;
   }
   S.linkData = {length: n, attributes: {
-    getSourcePosition: {value: SRC, size: 2}, getTargetPosition: {value: TGT, size: 2},
+    getSourcePosition: {value: SRC, size: 2}, getTargetPosition: {value: TLTGT, size: 2},
     getColor: {value: LCOL, size: 4, normalized: true}, getWidth: {value: LW, size: 1}}};
+  for (let j = 0; j < TOF.length; j++) {  // each segment of a turn curve has the color and width of its link
+    const l = TOF[j];
+    TCOL.set(LCOL.subarray(4 * l, 4 * l + 4), 4 * j);
+    TW[j] = LW[l];
+  }
+  S.turnData = {length: TOF.length, attributes: {
+    getSourcePosition: {value: TSRC, size: 2}, getTargetPosition: {value: TTGT, size: 2},
+    getColor: {value: TCOL, size: 4, normalized: true}, getWidth: {value: TW, size: 1}}};
+  for (let j = 0; j < SOF.length; j++) {  // each segment of a link shape has the color and width of its link
+    const l = SOF[j];
+    SCOL.set(LCOL.subarray(4 * l, 4 * l + 4), 4 * j);
+    SW[j] = LW[l];
+  }
+  S.shapeData = {length: SOF.length, attributes: {
+    getSourcePosition: {value: SSRC, size: 2}, getTargetPosition: {value: STGT, size: 2},
+    getColor: {value: SCOL, size: 4, normalized: true}, getWidth: {value: SW, size: 1}}};
   S.dirty = true;
 }
 
@@ -390,7 +574,12 @@ function place(R, t) {
     const q = 1 - rank * QSTEP[l];
     if (f > q) f = q;
     if (f < 0) f = 0;
-    POS[2 * m] = SRC[2 * l] + DX[l] * f; POS[2 * m + 1] = SRC[2 * l + 1] + DY[l] * f;
+    if (CX[l] === CX[l] || SHS[l] >= 0) {  // a turn link: along its curve; a link with a shape: along its polyline
+      const p = SHS[l] >= 0 ? shapeAt(l, f) : curveAt(l, f);
+      POS[2 * m] = p[0]; POS[2 * m + 1] = p[1];
+    } else {
+      POS[2 * m] = SRC[2 * l] + DX[l] * f; POS[2 * m + 1] = SRC[2 * l + 1] + DY[l] * f;
+    }
     const rgb = byKind ? CLASSES[c].rgb : INK;
     COL[4 * m] = rgb[0]; COL[4 * m + 1] = rgb[1]; COL[4 * m + 2] = rgb[2]; COL[4 * m + 3] = byKind ? 235 : 150;
     RAD[m] = CLASSES[c].r;
@@ -415,6 +604,16 @@ function draw() {
   overlay.setProps({layers: [
     new LineLayer({id: 'links', data: S.linkData, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
       onClick: (info) => showLink(info.index)}),
+    new LineLayer({id: 'turns', data: S.turnData, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
+      onClick: (info) => showLink(TOF[info.index])}),
+    new LineLayer({id: 'shapes', data: S.shapeData, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
+      onClick: (info) => showLink(SOF[info.index])}),
+    ...(map.getZoom() >= LABEL_ZOOM ? [new deck.TextLayer({id: 'delay', data: delayLabels(), getPosition: (d) => d.p,
+      getText: (d) => d.s, getColor: (d) => d.c, getSize: 11, sizeUnits: 'pixels', fontFamily: 'system-ui, sans-serif',
+      background: true, getBackgroundColor: [13, 13, 13, 200], backgroundPadding: [3, 1],
+      // labels that overlap: the longer delay stays (a wait first, then a late turn, then the node delay)
+      extensions: [new deck.CollisionFilterExtension()], getCollisionPriority: (d) => d.w,
+      updateTriggers: {getText: S.labelKey, getColor: S.labelKey, getCollisionPriority: S.labelKey}})] : []),
     new ScatterplotLayer({id: 'veh', data: {length: shown, attributes: {
       getPosition: {value: POS ? POS.subarray(0, 2 * shown) : new Float64Array(0), size: 2},
       getFillColor: {value: COL ? COL.subarray(0, 4 * shown) : new Uint8Array(0), size: 4, normalized: true},
@@ -647,14 +846,27 @@ function lineChart(el, xs, series, digits, xname = 'iteration', extreme = '') {
 async function showLink(i) {
   const net = S.net;
   if (i < 0 || i >= S.n) return;
+  const turn = CX[i] === CX[i];
+  // QSim storage of the link: at least the flow of one time step and the flow during the free time; it takes a vehicle
+  // while the used places are fewer than the storage, so a part of a place counts as a full place
+  const flow = net.cap[i] / 3600 * S.sample;
+  const places = Math.ceil(Math.max(net.len[i] * net.lanes[i] / net.cell * S.storage, flow, net.len[i] / net.fs[i] * flow));
   $('info').innerHTML = `<h2>Link ${esc(net.ids[i])}</h2>
-    ${net.pt[i] ? '<p class="note">For public transport only. In a PT pseudo-network this is a straight line between two stops, not a road.</p>' : ''}<dl>
+    ${net.pt[i] ? '<p class="note">For public transport only. In a PT pseudo-network this is a straight line between two stops, not a road.</p>'
+      : net.nocar && net.nocar[i] ? '<p class="note">No cars on this link: walk, bike or public transport only (for example, the closed direction of a one-way street).</p>' : ''}
+    ${CX[i] === CX[i] ? '<p class="note">A turn inside an expanded intersection. The curve is only a drawing: the length and the time come from the link attributes.</p>' : ''}<dl>
     <dt>Length</dt><dd>${num(net.len[i])} m</dd>
     <dt>Free speed</dt><dd>${num(net.fs[i] * 3.6)} km/h</dd>
     <dt>Capacity</dt><dd>${net.out[i] ? 'No limit (outside the simulated area)' : `${num(net.cap[i])} veh/h`}</dd>
-    <dt>Lanes</dt><dd>${num(net.lanes[i], 1)}</dd></dl>
+    <dt>Lanes</dt><dd>${num(net.lanes[i], 1)}</dd>
+    ${turn ? `${TD[i] >= 0 ? `<dt>Node delay</dt><dd>${num(TD[i], 1)} s</dd>` : ''}
+    <dt>Time at free speed</dt><dd>${num(TT0[i])} s</dd>
+    <dt>Places</dt><dd>${num(places)} of the sample (${num(places / S.sample)} veh)</dd>` : ''}</dl>
+    ${turn ? `<p class="note">A vehicle stays on this link for the node delay. While the places are full, the next vehicle to
+      this turn waits at the end of the approach link, and the vehicles behind it wait too: an approach link has one queue
+      for all its turns.</p>` : ''}
     ${S.src ? `<h2>Flow, veh/h</h2><div class="chart" id="c-flow"></div>
-    <h2>Speed, km/h</h2><div class="chart" id="c-speed"></div>` : ''}`;
+    <h2>${turn ? 'Time on the link, s' : 'Speed, km/h'}</h2><div class="chart" id="c-speed"></div>` : ''}`;
   if (!S.src) return;
   let d;
   try { d = await api(`/api/link?src=${encodeURIComponent(S.src)}&i=${i}`); } catch (e) { return; }
@@ -662,8 +874,9 @@ async function showLink(i) {
   const hours = d.bin_s / 3600, xs = d.rows.map((_, b) => hms(b * d.bin_s).slice(0, 5));
   lineChart($('c-flow'), xs, [{name: 'flow', color: SERIES[0],
     values: d.rows.map((r) => (r[0] / S.sample + r[1]) / hours)}], 0, 'time', 'max');
-  lineChart($('c-speed'), xs, [{name: 'speed', color: SERIES[0],
-    values: d.rows.map((r) => (r[2] ? net.len[i] / (r[3] / r[2]) : net.fs[i]) * 3.6)}], 0, 'time', 'min');
+  lineChart($('c-speed'), xs, turn ? [{name: 'time', color: SERIES[0], values: d.rows.map((r) => (r[2] ? r[3] / r[2] : TT0[i]))}]
+    : [{name: 'speed', color: SERIES[0], values: d.rows.map((r) => (r[2] ? net.len[i] / (r[3] / r[2]) : net.fs[i]) * 3.6)}],
+    0, 'time', turn ? 'max' : 'min');
 }
 
 async function showVehicle(v, link) {

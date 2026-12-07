@@ -35,6 +35,7 @@ import csv
 import gzip
 import hashlib
 import html
+import io
 import itertools
 import json
 import os
@@ -74,6 +75,11 @@ PT_MODES = {"pt", "bus", "rail", "tram", "subway", "metro", "train", "light_rail
             "gondola", "cable_car", "monorail", "trolleybus", "artificial", "stopFacilityLink"}
 OPEN_CAP = 1e6  # veh/h: a subarea (cut-out) network gives this capacity or more to the links outside the simulated area
 AREA_FILE = "viz_area.geojson"  # optional file in a run directory: the boundary of the simulated area (GeoJSON, WGS84)
+# Port node of an expanded intersection: "<node>.in.<link>" (end of an approach link) or "<node>.out.<link>" (start of an
+# exit link). In such a network each turn is a link from an "in" port to an "out" port.
+PORT_RE = re.compile(r"^(.+)\.(in|out)\.(.+)$")
+DELAY_ATTRS = ("node_delay_s", "t0prt_s")  # link attributes with the node delay of a turn link, s
+SHAPES_FILE = "viz_link_shapes.csv.gz"  # optional bend points of links: "link;points", points "x y,x y,…" without the ends
 ZSTD_HELP = ("This run uses zstd compression (.zst). Python 3.14, or the package zstandard, is necessary "
              "(pip install zstandard).")
 
@@ -194,14 +200,113 @@ def _seconds(hms: str) -> float:
     return sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
 
 
-def load_network(path: Path, crs: str | None, crs_fallback: str | None) -> tuple[dict[bytes, int], bytes, int]:
+def expanded_view(nodes: dict[str, tuple[float, float]], links: list[tuple],
+                  shapes: dict[str, list[tuple[float, float]]] | None = None) -> dict[str, tuple[str, str]]:
+    """Drawing of expanded intersections. Changes the port coordinates in nodes, returns {turn link id: (approach, exit)}.
+
+    A network builder puts each port a few meters from the intersection center and to the side, thus the straight turn
+    links cross the intersection as chords. For the drawing, each port goes to the axis of its link (the client offsets
+    the two directions itself): the line to the far end of the link, or to the nearest bend point if the link has a shape.
+    The client draws each turn link as a curve from the end of its approach link to the start of its exit link, tangent
+    to both. Only the drawing changes: the length and the free speed come from the attributes.
+    """
+    shapes = shapes or {}
+    groups: dict[str, list[tuple[float, float]]] = {}
+    ports = {}
+    for k in nodes:
+        m = PORT_RE.match(k)
+        if m:
+            ports[k] = m.groups()
+            groups.setdefault(m.group(1), []).append(nodes[k])
+    if not ports:
+        return {}
+    center = {g: (sum(p[0] for p in v) / len(v), sum(p[1] for p in v) / len(v)) for g, v in groups.items()}
+    ends = {r[0]: (r[1], r[2]) for r in links}
+    moved = {}
+    for k, (g, side, lid) in ports.items():
+        if lid not in ends:
+            continue
+        (cx, cy), (px, py) = center[g], nodes[k]
+        r2 = (px - cx) ** 2 + (py - cy) ** 2
+        # the first bend point from this end of the link that is farther from the center than the port, else the far end
+        seq = reversed(shapes.get(lid, ())) if side == "in" else iter(shapes.get(lid, ()))
+        ox, oy = next((q for q in seq if (q[0] - cx) ** 2 + (q[1] - cy) ** 2 > r2),
+                      nodes[ends[lid][0] if side == "in" else ends[lid][1]])
+        d = ((ox - cx) ** 2 + (oy - cy) ** 2) ** 0.5
+        if d > 0:
+            # the port keeps its distance from the center, not its projection: a builder that places the port toward
+            # the far node of a curved link (a loop ramp) puts it on the wrong side, and the projection keeps it there
+            s = r2 ** 0.5
+            moved[k] = (cx + s * (ox - cx) / d, cy + s * (oy - cy) / d)
+    nodes.update(moved)
+    # bend points closer to the intersection center than the port: the drawn line would go back to them
+    for lid, shape in shapes.items():
+        if lid not in ends:
+            continue
+        for node, last in ((ends[lid][0], False), (ends[lid][1], True)):
+            p = ports.get(node)
+            if not p:
+                continue
+            (cx, cy), (px, py) = center[p[0]], nodes[node]
+            r2 = (px - cx) ** 2 + (py - cy) ** 2
+            far = lambda q: (q[0] - cx) ** 2 + (q[1] - cy) ** 2 > r2
+            while shape and not far(shape[-1] if last else shape[0]):
+                shape.pop(-1 if last else 0)
+    turns = {}
+    for r in links:
+        a, b = ports.get(r[1]), ports.get(r[2])
+        if a and b and a[1] == "in" and b[1] == "out" and a[2] in ends and b[2] in ends:
+            turns[r[0]] = (a[2], b[2])   # the port ids name the approach link and the exit link
+    return turns
+
+
+def read_shapes(path: Path | None) -> dict[str, list[tuple[float, float]]]:
+    """Bend points of links (optional file "link;points", points "x y,x y,…" in the network coordinates, without ends)."""
+    out: dict[str, list[tuple[float, float]]] = {}
+    if path is None or not path.is_file():
+        return out
+    with _open(path) as f:
+        rows = csv.reader(io.TextIOWrapper(f, encoding="utf-8"), delimiter=";")
+        next(rows, None)
+        for r in rows:
+            if len(r) == 2 and r[1]:
+                out[r[0]] = [tuple(float(v) for v in p.split()) for p in r[1].split(",")]
+    return out
+
+
+def shapes_file(run: Path, cfg: dict[str, str]) -> Path | None:
+    """The link shapes of a run: viz_link_shapes.csv.gz in the run directory, or <network>_shapes.csv.gz next to the
+    input network (the input configuration comes from the command line in the log, as for a run in progress)."""
+    own = run / SHAPES_FILE
+    if own.is_file():
+        return own
+    net = cfg.get("network.inputNetworkFile", "")
+    if not net:
+        return None
+    stem = Path(net).name.split(".xml")[0]
+    log = out_file(run, "logfile.log")
+    if not log.is_file():
+        return None
+    with open(log, "rb") as f:
+        m = re.search(r"Command: (.*)", f.read(65536).decode("utf-8", "replace"))
+    rel = next((a for a in (m.group(1).split() if m else []) if a.endswith(".xml") and not a.startswith("--")), None)
+    for b in [run, *run.parents] if rel else []:
+        if (b / rel).is_file():
+            cand = (b / rel).parent / Path(net).parent / f"{stem}_shapes.csv.gz"
+            return cand if cand.is_file() else None
+    return None
+
+
+def load_network(path: Path, crs: str | None, crs_fallback: str | None,
+                 shapes_path: Path | None = None) -> tuple[dict[bytes, int], bytes, int]:
     """MATSim network -> link index for the events parser, compressed JSON for the client, checksum of the ids.
 
     The links are in the order of their ids, compared as Java compares strings. The live module
     (LinkOrder.java) uses the same order, thus its recording and the events parser give each link the same number.
     """
     nodes: dict[str, tuple[float, float]] = {}
-    links = []  # (id, from, to, length, free speed, capacity, lanes, PT only)
+    links = []  # (id, from, to, length, free speed, capacity, lanes, PT only, no car)
+    delay: dict[int, float] = {}  # index in links -> node delay attribute of the link, s
     cell, capperiod, crs_net = 7.5, 3600.0, None
     with _open(path) as f:
         for ev, el in ET.iterparse(f, events=("start", "end")):
@@ -219,31 +324,51 @@ def load_network(path: Path, crs: str | None, crs_fallback: str | None) -> tuple
                               # a cut-out can write "Infinity", which is not valid JSON for the browser
                               round(min(float(el.get("capacity")) * 3600.0 / capperiod, 1e9), 1),
                               float(el.get("permlanes", 1)),
-                              1 if set(el.get("modes", "car").split(",")) <= PT_MODES else 0))
+                              1 if set(el.get("modes", "car").split(",")) <= PT_MODES else 0,
+                              # no car: a direction closed for cars (walk, bike, bus only), a footpath, a rail link
+                              0 if "car" in el.get("modes", "car").split(",") else 1))
                 el.clear()
             elif tag == "attribute" and el.get("name") == "coordinateReferenceSystem" and not nodes:
                 crs_net = el.text
+            elif tag == "attribute" and el.get("name") in DELAY_ATTRS and el.text:
+                delay[len(links)] = float(el.text)  # the attributes end before their link element
     # "Atlantis" is the MATSim name for "no real coordinate system"
     crs = next((c for c in (crs, crs_net, crs_fallback) if c and c.lower() != "atlantis"), None)
     if not crs:
-        raise InputError("The coordinate system of the network is not known. Set --crs, for example EPSG:32643.")
+        raise InputError("The coordinate system of the network is not known. Set --crs, for example EPSG:32633.")
     try:
         from pyproj import Transformer
     except ImportError:
         raise InputError("pyproj is necessary (pip install pyproj): the server converts the network coordinates to WGS84.")
+    delay_of = {links[k][0]: v for k, v in delay.items()}
+    ids_all = {r[0] for r in links}
+    shapes = {k: v for k, v in read_shapes(shapes_path).items() if k in ids_all}
+    turns = expanded_view(nodes, links, shapes)
+    tr = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
     names = list(nodes)
-    lon, lat = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(
-        [nodes[k][0] for k in names], [nodes[k][1] for k in names])
+    lon, lat = tr.transform([nodes[k][0] for k in names], [nodes[k][1] for k in names])
     ll = {k: (round(x, 6), round(y, 6)) for k, x, y in zip(names, lon, lat)}
     links.sort(key=lambda r: r[0].encode("utf-16-be"))  # the same order as String.compareTo in Java
     ids = [r[0] for r in links]
+    pos = {s: i for i, s in enumerate(ids)}
+    ti = [i for i, s in enumerate(ids) if s in turns]
+    si = [i for i, s in enumerate(ids) if shapes.get(s)]
+    flat = [p for i in si for p in shapes[ids[i]]]
+    slon, slat = tr.transform([p[0] for p in flat], [p[1] for p in flat]) if flat else ([], [])
     net = {
         "crs": crs, "cell": cell, "ids": ids,
         "x0": [ll[r[1]][0] for r in links], "y0": [ll[r[1]][1] for r in links],
         "x1": [ll[r[2]][0] for r in links], "y1": [ll[r[2]][1] for r in links],
         "len": [r[3] for r in links], "fs": [r[4] for r in links], "cap": [r[5] for r in links],
-        "lanes": [r[6] for r in links], "pt": [r[7] for r in links],
+        "lanes": [r[6] for r in links], "pt": [r[7] for r in links], "nocar": [r[8] for r in links],
         "out": [1 if r[5] >= OPEN_CAP else 0 for r in links],
+        # turn links of expanded intersections: index of the turn link, of its approach link and of its exit link
+        "turn": {"i": ti, "a": [pos[turns[ids[i]][0]] for i in ti], "b": [pos[turns[ids[i]][1]] for i in ti],
+                 # node delay of the turn from a link attribute (for example, the turn time t0 of a macro model), -1: none
+                 "d": [round(delay_of.get(ids[i], -1.0), 1) for i in ti]},
+        # bend points of links with a shape: index of the link, number of its points, the points (WGS84), without ends
+        "shape": {"i": si, "n": [len(shapes[ids[i]]) for i in si],
+                  "x": [round(x, 6) for x in slon], "y": [round(y, 6) for y in slat]},
     }
     index = {s.encode("utf-8"): i for i, s in enumerate(ids)}
     crc = zlib.crc32("\n".join(ids).encode("utf-8"))
@@ -875,10 +1000,11 @@ class Hub:
                 if not fallback or fallback.lower() == "atlantis":
                     fallback = self.crs
                 # runs of one scenario have equal copies of the network: parse the network one time for all of them
-                key = (hashlib.sha1(network.read_bytes()).hexdigest(), fallback)
+                shp = shapes_file(run, cfg)
+                key = (hashlib.sha1(network.read_bytes()).hexdigest(), fallback, str(shp))
                 if key not in self.nets:
-                    print(f"Network of {rid}: {network}", flush=True)
-                    self.nets[key] = load_network(network, None, fallback)
+                    print(f"Network of {rid}: {network}" + (f", link shapes: {shp}" if shp else ""), flush=True)
+                    self.nets[key] = load_network(network, None, fallback, shp)
                 # shortcut: each opened scenario and each network stay in memory (about 20 MB for 100 000 links);
                 # remove the oldest ones if one server process must show hundreds of different networks
                 viz = self.viz[rid] = Viz(run, cfg, *self.nets[key][:2], self.cache_root, self.nets[key][2])
@@ -1029,7 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", type=Path, help="config.xml, if the server does not find it")
     ap.add_argument("--network", type=Path, help="Network file, if the server does not find it")
     ap.add_argument("--crs", help="Coordinate system for a run that does not give one in its network or config, "
-                                  "for example EPSG:32643")
+                                  "for example EPSG:32633")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--cache-dir", type=Path, default=Path.home() / ".matsim_viz",
                     help="Directory for the parsed events (default: ~/.matsim_viz)")
