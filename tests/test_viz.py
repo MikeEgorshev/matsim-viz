@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -60,6 +61,8 @@ EVENTS = """<?xml version="1.0" encoding="utf-8"?>
 	<event time="310.0" type="left link" link="bc" vehicle="p1"  />
 	<event time="310.0" type="entered link" link="A&amp;B" vehicle="p1"  />
 	<event time="320.0" type="vehicle leaves traffic" person="p1" link="A&amp;B" vehicle="p1" networkMode="car" relativePosition="1.0"  />
+	<event time="320.0" type="actstart" person="p1" link="A&amp;B" x="1" y="2" actType="work"  />
+	<event time="330.0" type="actstart" person="p3" link="bc" x="1" y="2" actType="pt interaction"  />
 	<event time="400.0" type="stuckAndAbort" person="p2" link="bc" legMode="truck_g1"  />
 	<event time="950.0" type="left link" link="ab" vehicle="bus1"  />
 	<event time="950.0" type="entered link" link="zz" vehicle="bus1"  />
@@ -157,6 +160,10 @@ def main() -> int:
                          net["cap"] == [900.0, 1800.0, 3600.0] and net["pt"] == [1, 0, 0], str((net["cap"], net["pt"]))))
     results.append(check("network: no link is outside a simulated area", net["out"] == [0, 0, 0], str(net["out"])))
     results.append(check("network: flag \"no car\" for the link of PT only", net["nocar"] == [1, 0, 0], str(net["nocar"])))
+    results.append(check("network: free time of the QSim, floor(length / free speed)", net["ft"] == [50, 50, 50], str(net["ft"])))
+    results.append(check("network: each node is a site, with the site at the start and at the end of each link",
+                         [(net["sid"][a], net["sid"][b]) for a, b in zip(net["sf"], net["st"])]
+                         == [("c", "a"), ("a", "b"), ("b", "c")], str((net["sid"], net["sf"], net["st"]))))
     # a subarea (cut-out) network: the capacity outside the simulated area has no limit, also "Infinity"
     sub = tmp / "sub.network.xml"
     sub.write_text(NETWORK.replace('capacity="3600"', 'capacity="1000000"').replace('capacity="900"', 'capacity="Infinity"'),
@@ -211,8 +218,39 @@ def main() -> int:
     xj = json.loads(gzip.decompress(mv.load_network(xnet, None, None)[1]))
     results.append(check("expanded network: the turn link has the node delay from its attribute",
                          xj["turn"]["d"] == [12.4] and xj["ids"][xj["turn"]["i"][0]] == "ab:bc", str(xj["turn"])))
+    results.append(check("expanded network: the free time of the turn link is from the value of the file, not the rounded one",
+                         xj["ft"][xj["turn"]["i"][0]] == 12 and xj["fs"][xj["turn"]["i"][0]] == 0.08, str(xj["ft"])))
+    xs = [(xj["sid"][a], xj["sid"][b]) for a, b in zip(xj["sf"], xj["st"])]
+    results.append(check("expanded network: the ports of an intersection are one site, the turn link is inside it",
+                         sorted(xj["sid"]) == ["a", "b", "c"] and xs[xj["turn"]["i"][0]] == ("b", "b")
+                         and xs[xj["ids"].index("ab")] == ("a", "b"), str(xs)))
     results.append(check("expanded intersection, loop ramp: the port goes to the side where the shape arrives",
                          near(nodes3["x.in.we"], (650000.0, 4790000.0 + r)), str(nodes3["x.in.we"])))
+
+    # --- test calculation: the queue model of the QSim ---
+    # one link: 5 s of free time, one vehicle for each 2 s; three vehicles arrive together from outside
+    three = [(0, [0], False, False, 1.0)] * 3
+    left = mv.replay([(5, 0.5, 10.0)], three, 10.0)[0]
+    results.append(check("replay: free time + 1 s, then the flow capacity gives the interval", left == [[6], [8], [10]], str(left)))
+    left, maxq, _ = mv.replay([(5, 0.5, 10.0)], [(0, [0], False, False, 2.0)] * 3, 10.0)
+    results.append(check("replay: a vehicle of 2 PCE uses the flow capacity and the storage of two cars",
+                         left == [[6], [10], [14]] and maxq == [6.0], str((left, maxq))))
+    left = mv.replay([(5, 0.5, 10.0)], [(0, [0], False, False, 0.3)] * 3, 10.0, 0.3)[0]
+    results.append(check("replay: a vehicle below the PCE threshold does not wait for flow capacity", left == [[6]] * 3, str(left)))
+    left = mv.replay([(5, 0.5, 10.0)], [(0, [0], True, True, 1.0)] * 2, 10.0)[0]
+    results.append(check("replay: a vehicle from a parking position goes to the link end, with the flow capacity",
+                         left == [[1], [3]], str(left)))
+    # link 0 gives one vehicle for each 16 s to link 1, which has storage for one vehicle. A vehicle from outside
+    # is on link 1 when the second vehicle arrives: the end of link 0 is blocked for 6 s (t = 17..22).
+    block = [(0, [0, 1], False, False, 1.0)] * 3 + [(12, [1], False, False, 1.0)]
+    two = [(0, 0.0625, 10.0), (10, 1.0, 1.0)]
+    fast, slow = mv.replay(two, block, 100.0), mv.replay(two, block, 100.0, 0.0, False)
+    results.append(check("replay: a full link holds the vehicle before it; the fast capacity update counts the blocked time",
+                         fast[0] == [[1, 12], [23, 34], [34, 45], [23]] and fast[1] == [3.0, 1.0], str(fast)))
+    results.append(check("replay: the slow capacity update loses the blocked time (usingFastCapacityUpdate=false)",
+                         slow[0] == [[1, 12], [23, 34], [39, 50], [23]], str(slow)))
+    left = mv.replay(two, block, 3.0)[0]
+    results.append(check("replay: after the stuck time, the vehicle goes to the full link", left[1] == [20, 31], str(left)))
 
     # --- full parse of the events ---
     cache = tmp / "cache" / "full"
@@ -371,6 +409,43 @@ def main() -> int:
     results.append(check("HTTP: a chunk is 6 records of 16 bytes", code == 200 and len(gzip.decompress(body)) == 96, str(code)))
     code, head, body = get(base + f"/api/link?{q}&src=it.0&i={BC}")
     results.append(check("HTTP: profile of the link bc", code == 200 and json.loads(body)["rows"] == [[1, 0, 1, 285], [0, 0, 0, 0]], body.decode()))
+    # test calculation of the link ab: p1 and p2 start from a parking position (1 s), the bus drives the 500 m at
+    # 10 m/s and its next link is unknown, thus it arrives (50 s). With the free speed 5 m/s, the bus needs 100 s.
+    code, head, body = get(base + f"/api/test?{q}&src=it.0&kind=link&i={AB}")
+    t = json.loads(body)
+    tl = t["links"][0] if code == 200 and t.get("links") else {}
+    results.append(check("HTTP: test calculation of a link, run and replay",
+                         code == 200 and not t["edited"] and t["vehicles"] == 3 and tl["n"] == 3 and tl["sum"] == [930, 52]
+                         and tl["free"] == [51] and tl["fsum"] == [52], body[:300].decode()))
+    edit = urllib.parse.quote(json.dumps({str(AB): {"fs": 5}}))
+    code, head, body = get(base + f"/api/test?{q}&src=it.0&kind=link&i={AB}&e={edit}")
+    t = json.loads(body)
+    results.append(check("HTTP: test calculation with an edit of the free speed",
+                         code == 200 and t["edited"] and t["links"][0]["sum"] == [930, 52, 102] and t["links"][0]["free"] == [51, 101] and t["links"][0]["fsum"] == [52, 102],
+                         body[:300].decode()))
+    code, head, body = get(base + f"/api/test?{q}&src=it.0&kind=node&i={net['st'][AB]}")
+    t = json.loads(body)
+    results.append(check("HTTP: test calculation of a node has the links that end at the node",
+                         code == 200 and [x["i"] for x in t["links"]] == [AB], body[:300].decode()))
+    zero = urllib.parse.quote(json.dumps({str(AB): {"cap": 0}}))
+    codes = [get(base + p)[0] for p in (f"/api/test?{q}&src=it.0&kind=link&i=9", f"/api/test?{q}&src=it.0&kind=area&i=0",
+                                        f"/api/test?{q}&src=it.0&kind=link&i={AB}&e={zero}",
+                                        f"/api/test?{q}&src=it.0&kind=link&i={AB}&e=%5B1%5D",
+                                        f"/api/test?{q}&src=it.0&kind=link&i={AB}&e=" + urllib.parse.quote('{"1": {"cap": null}}'))]
+    results.append(check("HTTP: test calculation: a wrong link, kind or edit is 404", codes == [404] * 5, str(codes)))
+    mv.OD_PERIODS = ((0, 300), (300, 600))  # the events of the test are in the first minutes of the day
+    for _ in range(50):
+        code, head, body = get(base + f"/api/od?{q}&src=it.0")
+        if json.loads(body).get("state") != "building":
+            break
+        time.sleep(0.2)
+    od = json.loads(body)
+    code2, head, body = get(base + f"/api/oddata?{q}&src=it.0")
+    ends = struct.unpack("<18I", gzip.decompress(body)) if code2 == 200 else ()
+    results.append(check("HTTP: trip ends: generation on ab, absorption on A&B, a PT stop activity is not a trip end",
+                         code == 200 and od["state"] == "done" and ends[:6] == (0, 1, 0, 1, 0, 0), f"{od} {ends}"))
+    results.append(check("HTTP: trip ends by period: the generation at 290 s and the absorption at 320 s",
+                         ends[6:] == (0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0) and od["periods"] == [[0, 300], [300, 600]], f"{od} {ends}"))
     code, head, body = get(base + f"/api/vehicle?{q}&src=it.0&i=0")
     results.append(check("HTTP: vehicle 0 is the bus with its transit line", code == 200 and json.loads(body) ==
                          {"id": "bus1", "mode": "pt", "line": "Linie Ü1", "route": "Linie Ü1_0"}, body.decode()))

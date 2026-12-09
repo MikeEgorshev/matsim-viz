@@ -3,3 +3,5 @@ __pycache__/
 java/*.jar
 demo/
 .claude/
+promo/out/*
+!promo/out/*-720p.mp4

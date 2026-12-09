@@ -91,6 +91,33 @@
   dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 6px 0 0; }
   dt { color: var(--muted); }
   dd { margin: 0; overflow-wrap: anywhere; }
+  /* editor of a link or of a node: it takes the place of the run progress panel */
+  #editor { top: 12px; right: 12px; width: 440px; max-width: calc(100% - 24px); max-height: calc(100% - 150px);
+    overflow-y: auto; display: none; z-index: 3; background: var(--surface); }
+  body.editing #editor { display: block; }
+  body.editing #right { display: none; }
+  body.editing .maplibregl-ctrl-bottom-right { right: 456px; }
+  #editor h1 { flex: 1; overflow-wrap: anywhere; }
+  #edclose { padding: 0 8px 2px; font-size: 17px; line-height: 1.2; }
+  .form { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; margin-top: 8px; }
+  .form label { display: grid; gap: 2px; color: var(--muted); font-size: 12px; }
+  input[type="number"] { font: inherit; color: var(--ink); background: var(--plane); border: 1px solid var(--axis);
+    border-radius: 6px; padding: 4px 6px; width: 100%; min-width: 0; font-variant-numeric: tabular-nums; }
+  input[type="number"]:hover { border-color: var(--muted); }
+  input.changed { border-color: var(--warn); }
+  .btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .lnk { background: none; border: 0; padding: 0; color: var(--s1); text-align: left; overflow-wrap: anywhere; }
+  .lnk:hover { text-decoration: underline; }
+  .grid { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .grid th { color: var(--muted); font-weight: 400; text-align: right; padding: 2px 0 2px 6px; vertical-align: bottom; }
+  .grid td { text-align: right; padding: 2px 0 2px 6px; }
+  .grid th:first-child, .grid td:first-child { text-align: left; padding-left: 0; max-width: 150px; }
+  .grid input { width: 64px; padding: 2px 4px; text-align: right; }
+  .grid tr.worse td.t { color: var(--serious); }
+  .grid tr.better td.t { color: var(--good); }
+  .legend input[type="checkbox"] { accent-color: var(--s1); margin: 0; }
+  .sw.ring { background: none !important; border: 2.5px solid; }
+
   /* a run without events: a note replaces the time bar and the layer controls, which have nothing to show */
   #noev { left: 12px; right: 12px; bottom: 12px; display: none; border-left: 3px solid var(--warn); }
   #noev b { display: block; font-size: 15px; margin-bottom: 3px; }
@@ -236,6 +263,13 @@
     </div>
     <ul class="legend" id="legend"></ul>
     <p class="note" id="legendnote"></p>
+    <h2>Trip ends</h2>
+    <ul class="legend" id="od">
+      <li><label><input type="checkbox" data-od="0"><span class="sw" style="background:rgb(201,133,0)"></span>Generation: trips start</label></li>
+      <li><label><input type="checkbox" data-od="1"><span class="sw ring" style="border-color:rgb(144,133,233)"></span>Absorption: trips end</label></li>
+    </ul>
+    <div class="seg" id="odperiod" role="group" aria-label="Period of the trip ends" hidden></div>
+    <p class="note" id="odnote"></p>
   </div>
 
   <div id="info"></div>
@@ -253,6 +287,15 @@
   <div class="chart" id="c-modes"></div>
   <h2>Iteration duration, min</h2>
   <div class="chart" id="c-dur"></div>
+</aside>
+
+<aside id="editor" class="panel" aria-label="Editor of a link or of a node">
+  <div class="head"><h1 id="edtitle"></h1><button id="edclose" title="Close the editor" aria-label="Close the editor">&times;</button></div>
+  <div id="edbody"></div>
+  <div id="edtest"></div>
+  <h2>Edits</h2>
+  <div class="sub" id="edcount"></div>
+  <div class="btns"><button id="edexport">Export the edits</button><button id="edclear">Remove all edits</button></div>
 </aside>
 
 <footer id="time" class="panel">

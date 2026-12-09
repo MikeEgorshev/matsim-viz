@@ -38,6 +38,7 @@ import html
 import io
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -49,6 +50,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 import zlib
 from array import array
+from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -79,6 +81,12 @@ AREA_FILE = "viz_area.geojson"  # optional file in a run directory: the boundary
 # exit link). In such a network each turn is a link from an "in" port to an "out" port.
 PORT_RE = re.compile(r"^(.+)\.(in|out)\.(.+)$")
 DELAY_ATTRS = ("node_delay_s", "t0prt_s")  # link attributes with the node delay of a turn link, s
+# Trip ends by link in a cache directory: activities that end and activities that start (two uint32 arrays), for the
+# day and then for each period of OD_PERIODS. A change of the periods needs a new file name.
+OD_FILE = "trip_ends.bin.gz"
+OD_PERIODS = ((6 * 3600, 10 * 3600), (16 * 3600, 20 * 3600))  # morning and evening, s
+TEST_KEEP = 600        # traversal lists of this number of links stay in memory for the next test calculation
+TEST_TAIL_S = 12 * 3600  # a test calculation stops this long after the last arrival: a capacity near zero has no end
 SHAPES_FILE = "viz_link_shapes.csv.gz"  # optional bend points of links: "link;points", points "x y,x y,…" without the ends
 ZSTD_HELP = ("This run uses zstd compression (.zst). Python 3.14, or the package zstandard, is necessary "
              "(pip install zstandard).")
@@ -326,7 +334,9 @@ def load_network(path: Path, crs: str | None, crs_fallback: str | None,
                               float(el.get("permlanes", 1)),
                               1 if set(el.get("modes", "car").split(",")) <= PT_MODES else 0,
                               # no car: a direction closed for cars (walk, bike, bus only), a footpath, a rail link
-                              0 if "car" in el.get("modes", "car").split(",") else 1))
+                              0 if "car" in el.get("modes", "car").split(",") else 1,
+                              # free time of the QSim, s, from the values of the file: the rounded ones can give 1 s more
+                              int(min(float(el.get("length")) / max(float(el.get("freespeed")), 1e-9), 1e9))))
                 el.clear()
             elif tag == "attribute" and el.get("name") == "coordinateReferenceSystem" and not nodes:
                 crs_net = el.text
@@ -351,6 +361,12 @@ def load_network(path: Path, crs: str | None, crs_fallback: str | None,
     links.sort(key=lambda r: r[0].encode("utf-16-be"))  # the same order as String.compareTo in Java
     ids = [r[0] for r in links]
     pos = {s: i for i, s in enumerate(ids)}
+    # the site of a node: its expanded intersection (all ports of one intersection have one site), or the node itself
+    sites: dict[str, int] = {}
+
+    def site(node: str) -> int:
+        m = PORT_RE.match(node)
+        return sites.setdefault(m.group(1) if m else node, len(sites))
     ti = [i for i, s in enumerate(ids) if s in turns]
     si = [i for i, s in enumerate(ids) if shapes.get(s)]
     flat = [p for i in si for p in shapes[ids[i]]]
@@ -361,7 +377,9 @@ def load_network(path: Path, crs: str | None, crs_fallback: str | None,
         "x1": [ll[r[2]][0] for r in links], "y1": [ll[r[2]][1] for r in links],
         "len": [r[3] for r in links], "fs": [r[4] for r in links], "cap": [r[5] for r in links],
         "lanes": [r[6] for r in links], "pt": [r[7] for r in links], "nocar": [r[8] for r in links],
-        "out": [1 if r[5] >= OPEN_CAP else 0 for r in links],
+        "out": [1 if r[5] >= OPEN_CAP else 0 for r in links], "ft": [r[9] for r in links],
+        # site (node or expanded intersection) at the start and at the end of each link, and the site ids
+        "sf": [site(r[1]) for r in links], "st": [site(r[2]) for r in links], "sid": list(sites),
         # turn links of expanded intersections: index of the turn link, of its approach link and of its exit link
         "turn": {"i": ti, "a": [pos[turns[ids[i]][0]] for i in ti], "b": [pos[turns[ids[i]][1]] for i in ti],
                  # node delay of the turn from a link attribute (for example, the turn time t0 of a macro model), -1: none
@@ -719,6 +737,271 @@ def adopt_cache(root: Path, events: Path, orphans: dict[tuple, tuple[Path, dict]
         return None
 
 
+# ------------------------------------------------- test calculation, trip ends
+
+def link_traversals(cache: Path, chunks: int, links: set[int]) -> dict[int, dict[tuple[int, int], tuple]]:
+    """Traversals of some links from the animation chunks: link -> {(vehicle, entry time): (entry time, duration,
+    kind and flag, vehicle)}. A traversal that is open at the end of a chunk has a record in each of these chunks.
+    The complete record is in the last one, thus it replaces the open records.
+    """
+    out: dict[int, dict[tuple[int, int], tuple]] = {l: {} for l in links}
+    needles = [(l, struct.pack("<I", l)) for l in links]
+    for k in range(chunks):
+        a = array("I")
+        a.frombytes(gzip.decompress((cache / f"chunk_{k:05d}.bin.gz").read_bytes()))
+        col = a[2::4].tobytes()  # the link column: a search in bytes is much faster than a loop on the records
+        for l, needle in needles:
+            p = col.find(needle)
+            while p >= 0:
+                if p % 4 == 0:   # not a match across two adjacent link numbers; record p / 4 starts at word p
+                    t0, w, _, v = a[p:p + 4]
+                    out[l][(v, t0)] = (t0, w & 0xFFFF, w >> 16 & 0xFF, v)
+                p = col.find(needle, p + 1)
+    return out
+
+
+def read_pce(run: Path) -> tuple[dict[str, float], float]:
+    """Passenger car equivalents (PCE) of a run: by vehicle type id from output_vehicles.xml (for the vehicles of a
+    network mode, MATSim gives the type the name of the mode), and the PCE of the most frequent transit vehicle type.
+    A run without these files gives 1 to all vehicles.
+    """
+    def text(name: str, limit: int) -> str:
+        f = next((f for f in (out_file(run, name + ext) for ext in (".gz", ".zst", "")) if f.is_file()), None)
+        if f is None:
+            return ""
+        with _open(f) as h:
+            return h.read(limit).decode("utf-8", "replace")
+
+    def pces(xml: str) -> dict[str, float]:
+        found = ((t, re.search(r'passengerCarEquivalents pce="([^"]+)"', body))
+                 for t, body in re.findall(r'<vehicleType id="([^"]+)"(.*?)</vehicleType>', xml, re.S))
+        return {t: float(m.group(1)) for t, m in found if m}
+
+    modes = pces(text("output_vehicles.xml", 1 << 20))  # the types are at the start of the file
+    transit = text("output_transitVehicles.xml", 1 << 27)
+    used: dict[str, int] = {}
+    for t in re.findall(r'<vehicle id="[^"]+" type="([^"]+)"', transit):
+        used[t] = used.get(t, 0) + 1
+    return modes, pces(transit).get(max(used, key=used.get), 1.0) if used else 1.0
+
+
+def replay(links: list[tuple[int, float, float]], vehs: list[tuple], stuck: float, ease: float = 0.0,
+           fast: bool = True) -> tuple[list, list, list]:
+    """The mobsim of some links with fixed arrivals: the queue model of the MATSim QSim (FIFO, flow capacity, storage).
+
+    links: for each link, the free time floor(length / free speed), the flow capacity for each second and the storage
+    capacity, the two in PCE of the sample. vehs, in the order of the time: (arrival time at the first link, path as
+    link numbers, starts from a parking position, arrives on its last link, PCE). ease: a vehicle with this PCE or
+    less does not wait for flow capacity (qsim.pcuThresholdForFlowCapacityEasing). fast: the value of
+    qsim.usingFastCapacityUpdate; with False, a link collects no flow capacity for the time that its end was blocked.
+    Returns: for each vehicle the times at which it left the links of its path; for each link the largest load on it
+    in PCE, and the total time that vehicles waited before it because it was full, s.
+
+    One time step is one second, as in the QSim: first the intersections move the vehicles that passed the end of a link
+    to their next link (if it has storage, or after the stuck time), then each link moves the vehicles whose free time
+    is over to its end, while its flow capacity permits (the rule of QueueWithBuffer in MATSim 2026.0). A vehicle that
+    leaves the last link of its path has no limit ahead.
+    shortcut: a transit vehicle does not stop at its stops, and the intersection serves its approach links in a
+    fixed order (QSim: a random order); a full run gives these two.
+    """
+    n, nv, inf = len(links), len(vehs), float("inf")
+    free, cap, room = [s[0] for s in links], [s[1] for s in links], [s[2] for s in links]
+    q = [deque() for _ in range(n)]      # on the link: (earliest time at the link end, vehicle)
+    buf = [deque() for _ in range(n)]    # passed the link end, waits for storage on the next link
+    wait = [deque() for _ in range(n)]   # starts from a parking position on the link
+    gate = [deque() for _ in range(n)]   # comes from outside, waits for storage on the link
+    acc, acc_t = list(cap), [0] * n      # flow capacity that the link has collected, and the time of the last update
+    used, bsum = [0.0] * n, [0.0] * n    # PCE on the link, and PCE in its buffer
+    moved, gmoved = [0] * n, [0] * n     # when the first vehicle of the buffer (of the gate) became the first one
+    wake = [inf] * n                     # a link has nothing to do before this time
+    maxq, gwait = [0.0] * n, [0] * n
+    step = [0] * nv
+    left: list[list[int]] = [[] for _ in range(nv)]
+    offering: set[int] = set()
+    gated: set[int] = set()
+    i = busy = 0
+    t = vehs[0][0] if nv else 0
+    end = vehs[-1][0] + TEST_TAIL_S if nv else 0
+
+    def enter(l: int, v: int) -> None:
+        q[l].append((t + free[l], v))
+        used[l] += vehs[v][4]
+        if wake[l] > t + free[l]:
+            wake[l] = t + free[l]
+        if used[l] > maxq[l]:
+            maxq[l] = used[l]
+
+    def grow(l: int, upto: int) -> None:
+        """Collect the flow capacity of the seconds up to this one: the value for each second, up to the value minus
+        the PCE in the buffer. A link at this limit collects nothing: the slow update loses these seconds, the fast
+        update (QSim calculates it when a vehicle asks) counts them later."""
+        if acc_t[l] < upto:
+            rest = cap[l] - bsum[l]
+            if acc[l] < rest:
+                acc[l] = min(acc[l] + (upto - acc_t[l]) * cap[l], rest)
+                acc_t[l] = upto
+            elif not fast:
+                acc_t[l] = upto
+
+    def to_buffer(l: int, v: int) -> bool:
+        """Move a vehicle to the buffer if the link has flow capacity."""
+        grow(l, t)
+        if acc[l] <= 0 and vehs[v][4] > ease:
+            return False
+        acc[l] -= vehs[v][4]
+        acc_t[l] = t
+        bsum[l] += vehs[v][4]
+        if not buf[l]:
+            moved[l] = t
+        buf[l].append(v)
+        return True
+
+    while (i < nv or busy) and t <= end:
+        if not offering and not gated:   # no vehicle waits for storage: go to the next event
+            t = max(t, min(min(wake), vehs[i][0] if i < nv else inf))
+            if t > end:
+                break
+        while i < nv and vehs[i][0] <= t:
+            l = vehs[i][1][0]
+            if vehs[i][2]:
+                wait[l].append(i)
+                wake[l] = min(wake[l], t)
+            else:
+                if not gate[l]:
+                    gmoved[l] = t
+                gate[l].append(i)
+                gated.add(l)
+            busy += 1
+            i += 1
+        for l in sorted(offering):       # intersections: from the end of a link to the next link
+            b = buf[l]
+            while b:
+                v = b[0]
+                path, k = vehs[v][1], step[v] + 1
+                if k < len(path):
+                    if used[path[k]] >= room[path[k]] and t - moved[l] <= stuck:
+                        break
+                    step[v] = k
+                    enter(path[k], v)
+                else:
+                    busy -= 1
+                if not fast:
+                    grow(l, t - 1)       # the seconds before this one had the vehicle in the buffer
+                b.popleft()
+                bsum[l] -= vehs[v][4]
+                left[v].append(t)
+                moved[l] = t
+            if not b:
+                bsum[l] = 0.0            # no rounding rest
+                offering.discard(l)
+        for l in sorted(gated):          # arrivals from outside
+            g = gate[l]
+            while g and (used[l] < room[l] or t - gmoved[l] > stuck):
+                v = g.popleft()
+                gmoved[l] = t
+                gwait[l] += t - vehs[v][0]
+                enter(l, v)
+            if not g:
+                gated.discard(l)
+        for l in range(n):               # links: from the queue to the buffer
+            if wake[l] > t:
+                continue
+            qq, w = q[l], wait[l]
+            while qq and qq[0][0] <= t:
+                v = qq[0][1]
+                if vehs[v][3] and step[v] == len(vehs[v][1]) - 1:  # arrives here: flow capacity is not necessary
+                    left[v].append(t)
+                    busy -= 1
+                elif not to_buffer(l, v):
+                    break
+                qq.popleft()
+                used[l] -= vehs[v][4]
+            if not qq:
+                used[l] = 0.0            # no rounding rest
+            while w and to_buffer(l, w[0]):
+                w.popleft()
+            if buf[l]:
+                offering.add(l)
+            if not qq and not w:
+                wake[l] = inf
+            elif not w and qq[0][0] > t:
+                wake[l] = qq[0][0]
+            elif buf[l]:
+                wake[l] = t + 1          # the capacity grows again when the buffer is empty
+            else:
+                wake[l] = max(t + 1, acc_t[l] + int(-acc[l] / cap[l]) + 1)
+        t += 1
+    return left, maxq, gwait
+
+
+class OdCounter(threading.Thread):
+    """Counts the trip ends by link from an events file: the activities that end on a link (generation of a trip)
+    and the activities that start on it (absorption). An activity whose type ends with " interaction" is a stage of
+    a trip and not its end. The result is two uint32 arrays by link for the day and for each period of OD_PERIODS; a
+    complete count goes to the cache directory.
+    """
+    EVENT = re.compile(rb'time="([0-9.]+)" type="act(start|end)"[^>]*')
+    LINK = re.compile(rb' link="([^"]*)"')
+    TYPE = re.compile(rb' actType="([^"]*)"')
+
+    def __init__(self, events: Path, link_index: dict[bytes, int], out: Path):
+        super().__init__(daemon=True)
+        self.events, self.link_index, self.out = events, link_index, out
+        self.size = events.stat().st_size
+        self.read = 0
+        self.state, self.error = "building", ""
+        self.data = b""
+
+    def meta(self) -> dict:
+        return {"state": self.state, "error": self.error, "read": self.read, "size": self.size, "periods": OD_PERIODS}
+
+    def run(self) -> None:
+        n, index = len(self.link_index), self.link_index
+        ends = [array("I", bytes(4 * n)) for _ in range(2 + 2 * len(OD_PERIODS))]  # generation, absorption; day, periods
+        tail = last = b""
+        complete = False
+        try:
+            with _open(self.events) as f:
+                raw = getattr(f, "fileobj", None)  # gzip: the position in the compressed file shows the progress
+                try:
+                    while True:
+                        block = f.read(1 << 22)
+                        if not block:
+                            break
+                        last = (last + block)[-64:]
+                        buf = tail + block
+                        cut = buf.rfind(b"\n") + 1
+                        tail, buf = buf[cut:], buf[:cut]
+                        for m in self.EVENT.finditer(buf):
+                            s = m.group(0)
+                            typ, link = self.TYPE.search(s), self.LINK.search(s)
+                            if typ is None or link is None or typ.group(1).endswith(b" interaction"):
+                                continue
+                            lb = link.group(1)
+                            li = index.get(lb)
+                            if li is None and b"&" in lb:  # the events file escapes the id, the network index does not
+                                li = index.get(html.unescape(lb.decode("utf-8", "replace")).encode("utf-8"))
+                            if li is not None:
+                                k, t = m.group(2) == b"start", float(m.group(1))
+                                ends[k][li] += 1
+                                for j, (t0, t1) in enumerate(OD_PERIODS):
+                                    if t0 <= t < t1:
+                                        ends[2 + 2 * j + k][li] += 1
+                        if raw is not None:
+                            self.read = raw.tell()
+                    complete = b"</events>" in last
+                except EOFError:  # MATSim writes the file at this moment: the count has the part that exists
+                    pass
+            self.data = gzip.compress(b"".join(a.tobytes() for a in ends), 6, mtime=0)
+            if complete and self.out.parent.is_dir():
+                tmp = self.out.with_suffix(".tmp")
+                tmp.write_bytes(self.data)
+                tmp.replace(self.out)
+            self.state = "done" if complete else "truncated"
+        except Exception as e:  # noqa: BLE001 - the thread must not stop without a message
+            self.state, self.error = "error", f"{type(e).__name__}: {e}"
+
+
 # -------------------------------------------------------------------- server
 
 def _rows(path: Path) -> list[list[str]]:
@@ -806,6 +1089,12 @@ class Viz:
         self.lock = threading.Lock()
         self.watched = 0.0  # time of the last mark in the recording directory of the live module
         self._live: tuple[str, Path, dict] | None = None
+        self._topo: dict | None = None
+        self._trav: dict[int, dict] = {}   # link -> traversals in the source _trav_of, for the test calculation
+        self._trav_of: tuple | None = None
+        self._pce: tuple[dict[str, float], float] | None = None
+        self.scan = threading.Lock()
+        self.counters: dict[str, OdCounter] = {}
 
     def live_root(self) -> Path | None:
         """Recording directory of the live module (java), if the run uses the module."""
@@ -942,6 +1231,164 @@ class Viz:
         with open(self.cache_of(key) / "vehicles.tsv", encoding="utf-8") as f:
             row = next(itertools.islice(f, vi, vi + 1)).rstrip("\n").split("\t")
         return dict(zip(("id", "mode", "line", "route"), row))
+
+    def topo(self) -> dict:
+        """Link attributes and topology for the test calculation, from the network JSON (read at the first use)."""
+        if self._topo is None:
+            net = json.loads(gzip.decompress(self.net_json))
+            n, sf, st = len(net["ids"]), net["sf"], net["st"]
+            turn = net["turn"]
+            exit_of = dict(zip(turn["i"], turn["b"]))       # turn link -> its exit link
+            turns: dict[int, list[int]] = {}                # approach link -> its turn links
+            inside: dict[int, list[int]] = {}               # site -> the turn links in it
+            for l, a in zip(turn["i"], turn["a"]):
+                turns.setdefault(a, []).append(l)
+                inside.setdefault(sf[l], []).append(l)
+            into: dict[int, list[int]] = {}                 # site -> the links that end in it (not turn links)
+            outof: dict[int, list[int]] = {}
+            for l in range(n):
+                if l not in exit_of:
+                    into.setdefault(st[l], []).append(l)
+                    outof.setdefault(sf[l], []).append(l)
+            self._topo = {"n": n, "cell": net["cell"], "sites": len(net["sid"]), "st": array("I", st), "ft": net["ft"],
+                          **{k: array("d", net[k]) for k in ("len", "fs", "cap", "lanes")},
+                          "exit": exit_of, "turns": turns, "inside": inside, "into": into, "outof": outof}
+        return self._topo
+
+    def traversals(self, key: str, meta: dict, links: set[int]) -> dict[int, dict]:
+        """Traversals of the links from the chunks of a source; the lists of the last links stay in memory."""
+        with self.scan:
+            sig = (key, meta["chunks"])
+            if sig != self._trav_of or len(self._trav) > TEST_KEEP:  # a different source, or a source that grows
+                self._trav, self._trav_of = {}, sig
+            new = links - self._trav.keys()
+            if new:
+                self._trav.update(link_traversals(self.cache_of(key), meta["chunks"], new))
+            return {l: self._trav[l] for l in links}
+
+    def test(self, key: str, kind: str, i: int, edits: dict[int, dict[str, float]]) -> dict:
+        """Test calculation of one network object: a link, or a node with its approach links and turn links.
+
+        The vehicles of the run pass the object again at their recorded entry times (function replay): one time with
+        the attributes of the run, and one time with the edited attributes. The routes and the times before the object
+        do not change, and the links after the object give no limit. Thus the result shows the effect of the attributes
+        on the object itself, not the reaction of the full network.
+        """
+        meta = self.meta(key, start=False)
+        if meta is None or kind not in ("link", "node"):
+            raise KeyError(key)
+        T = self.topo()
+        if kind == "node":
+            if not 0 <= i < T["sites"]:
+                raise KeyError(i)
+            obj = T["into"].get(i, []) + T["inside"].get(i, [])
+        else:
+            if not 0 <= i < T["n"]:
+                raise KeyError(i)
+            obj = [i]
+        if not obj:  # a node without an approach link
+            return {"bin_s": BIN_S, "vehicles": 0, "edited": False, "links": []}
+        # the links that a vehicle can take after each link of the object: a record there tells that it did not arrive
+        after = {l: [T["exit"][l]] if l in T["exit"] else T["turns"].get(l) or T["outof"].get(T["st"][l], []) for l in obj}
+        trav = self.traversals(key, meta, set(obj) | {x for l in obj for x in after[l]})
+        num = {l: j for j, l in enumerate(obj)}
+        start = {k: (l, r) for l in obj for k, r in trav[l].items() if r[1] != OPEN}
+        # a traversal that follows a traversal of the same vehicle on a link of the object is not the start of a path
+        follows = {(r[3], r[0] + r[1]) for _, r in start.values() if r[1]} & start.keys()
+        if self._pce is None:
+            self._pce = read_pce(self.run)
+        pce = [self._pce[1] if k == "pt" else self._pce[0].get(k, 1.0) for k in meta["kinds"]]
+        vehs = []
+        for k, (l, r) in start.items():
+            if k in follows:
+                continue
+            path, obs = [num[l]], [r[1]]
+            while r[1]:
+                nxt = start.get((r[3], r[0] + r[1]))
+                if nxt is None:
+                    break
+                l, r = nxt
+                path.append(num[l])
+                obs.append(r[1])
+            arrives = not any((r[3], r[0] + r[1]) in trav[x] for x in after[l])
+            kf = start[k][1][2]
+            vehs.append((k[1], path, bool(kf & 128), arrives, pce[kf & 127], obs))
+        vehs.sort(key=lambda v: v[0])
+        flow_f = float(self.cfg.get("qsim.flowCapacityFactor") or 1)
+        stor_f = float(self.cfg.get("qsim.storageCapacityFactor") or flow_f)
+        stuck = float(self.cfg.get("qsim.stuckTime") or 10)
+        ease = float(self.cfg.get("qsim.pcuThresholdForFlowCapacityEasing") or 0)
+        fast = (self.cfg.get("qsim.usingFastCapacityUpdate") or "true").lower() != "false"
+
+        def spec(e: dict[int, dict[str, float]]) -> list[tuple[int, float, float]]:
+            """Free time, flow capacity and storage capacity of each link of the object, as the QSim calculates them."""
+            out = []
+            for l in obj:
+                length, fs, cap, lanes = (e.get(l, {}).get(k, T[k][l]) for k in ("len", "fs", "cap", "lanes"))
+                c = max(cap / 3600.0 * flow_f, 1e-9)
+                free = int(length / fs) if e.get(l, {}).keys() & {"len", "fs"} else T["ft"][l]
+                out.append((free, c, max(length * lanes / T["cell"] * stor_f, c, length / fs * c)))
+            return out
+
+        runs = [spec({})] + ([spec(edits)] if any(l in edits for l in obj) else [])
+        results = [replay(s, vehs, stuck, ease, fast) for s in runs]
+        nb = max(1, meta["bins"])
+        # by link: [vehicles, time of the run, time of each replay, time without other vehicles for each replay], and
+        # the same by the bin of the entry time
+        R = len(runs)
+        tot = [[0, 0] + [0] * 2 * R for _ in obj]
+        bins = [[[0, 0] + [0] * 2 * R for _ in range(nb)] for _ in obj]
+        lost = [[0] * len(obj) for _ in runs]
+        for v, (t0, path, parked, arrives, _, obs) in enumerate(vehs):
+            t = t0
+            for s, j in enumerate(path):
+                for row in (tot[j], bins[j][min(nb - 1, t // BIN_S)]):
+                    row[0] += 1
+                    row[1] += obs[s]
+                t += obs[s]
+            for r, (left, _, _) in enumerate(results):
+                t = t0
+                for s, j in enumerate(path):
+                    if s >= len(left[v]):   # the replay stopped before this vehicle left the link
+                        lost[r][j] += 1
+                        continue
+                    # alone on the link: 1 s from a parking position; the free time to an arrival, 1 s more to pass
+                    alone = 1 if parked and s == 0 else runs[r][j][0] + (not (arrives and s == len(path) - 1))
+                    for row in (tot[j], bins[j][min(nb - 1, t // BIN_S)]):
+                        row[2 + r] += left[v][s] - t
+                        row[2 + R + r] += alone
+                    t = left[v][s]
+        return {"bin_s": BIN_S, "stuck": stuck, "vehicles": len(vehs), "edited": len(runs) > 1, "links": [{
+            "i": l, "n": tot[j][0], "sum": tot[j][1:2 + R], "fsum": tot[j][2 + R:],
+            "free": [s[j][0] + 1 for s in runs], "room": [round(s[j][2], 2) for s in runs],
+            "maxq": [round(r[1][j], 2) for r in results], "gate": [r[2][j] for r in results], "lost": [x[j] for x in lost],
+            "bins": bins[j]} for j, l in enumerate(obj)]}
+
+    def od(self, key: str) -> dict:
+        """State of the count of the trip ends of a source. The first call starts the count."""
+        if key.startswith("live."):
+            return {"state": "none", "error": "A live recording has no activity events. Select an events file."}
+        events = self.sources()[key]
+        f = self.cache_dir(events) / OD_FILE
+        if f.is_file():
+            return {"state": "done", "periods": OD_PERIODS}
+        with self.lock:
+            c = self.counters.get(key)
+            # count again if the events file is a different one, or if it grew after a count that was not complete
+            if c is None or c.events != events or (c.state != "building" and events.stat().st_size != c.size):
+                c = self.counters[key] = OdCounter(events, self.link_index, f)
+                c.start()
+            return c.meta()
+
+    def od_data(self, key: str) -> bytes:
+        """The counted trip ends: uint32 arrays by link (generation, absorption) for the day and for each period, gzip."""
+        f = self.cache_dir(self.sources()[key]) / OD_FILE
+        if f.is_file():
+            return f.read_bytes()
+        c = self.counters.get(key)
+        if c is None or not c.data:
+            raise KeyError(key)
+        return c.data
 
 
 def _table_stopwatch(path: Path) -> list[dict]:
@@ -1136,11 +1583,25 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(viz.link_series(q["src"], int(q["i"])))
             elif u.path == "/api/vehicle":
                 self._json(viz.vehicle(q["src"], int(q["i"])))
+            elif u.path == "/api/test":
+                # edits: {"<link>": {"len": m, "fs": m/s, "cap": veh/h, "lanes": n}}, each value more than zero
+                raw = json.loads(q.get("e") or "{}")
+                if not isinstance(raw, dict) or not all(isinstance(d, dict) for d in raw.values()):
+                    raise ValueError("the edits must be an object of objects")
+                edits = {int(l): {k: float(v) for k, v in d.items() if k in ("len", "fs", "cap", "lanes")}
+                         for l, d in raw.items()}
+                if any(not 0 < v < 1e12 for d in edits.values() for v in d.values()):
+                    raise ValueError("an edited attribute must be more than zero")
+                self._json(viz.test(q["src"], q.get("kind", "link"), int(q["i"]), edits))
+            elif u.path == "/api/od":
+                self._json(viz.od(q["src"]))
+            elif u.path == "/api/oddata":
+                self._send(viz.od_data(q["src"]), "application/octet-stream", gz=True)
             else:
                 raise KeyError(u.path)
         except InputError as e:  # the scenario exists, but the server cannot show it: the page shows this text
             self._json({"error": str(e)}, code=409)
-        except (KeyError, ValueError, StopIteration, OSError) as e:
+        except (KeyError, ValueError, TypeError, StopIteration, OSError) as e:
             self._json({"error": f"{type(e).__name__}: {e}"}, code=404)
         except (BrokenPipeError, ConnectionError):
             pass  # the user closed the tab during the answer

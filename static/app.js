@@ -39,6 +39,10 @@ const FLOW = [  // one hue from dark to light: a larger flow is lighter
   {min: 2500, rgb: [183, 211, 246]}, {min: 1500, rgb: [134, 182, 239]}, {min: 1000, rgb: [85, 152, 231]},
   {min: 600, rgb: [42, 120, 214]}, {min: 300, rgb: [28, 92, 171]}, {min: 100, rgb: [16, 66, 129]},
 ];
+const EDITED = [255, 196, 46], SELECTED = [255, 255, 255];  // links with an edit, links of the object in the editor
+const TRIPS = [{rgb: [201, 133, 0], ink: [240, 184, 70]}, {rgb: [144, 133, 233], ink: [186, 178, 246]}];  // generation, absorption
+const NODE_ZOOM = 14, NODE_ZOOM_ALL = 16;  // node circles: the intersections from the first zoom, all nodes from the second
+const OD_CELL_PX = 90;                     // trip ends: one circle for the links in a square of this size
 const OFFSET_M = 3;  // offset to the right of the link axis, so that the two directions do not overlap
 const LIBS = 'https://unpkg.com/';
 const STATE = {running: 'Running', completed: 'Completed', stopped: 'Stopped', nolog: 'No log'};
@@ -47,17 +51,29 @@ const S = {
   net: null, n: 0, src: null, meta: null, t: 0, playing: false, speed: 60, live: false, mode: 'kind',
   show: [true, true, true, true], chunks: new Map(), bins: new Map(), bin: -1, dirty: true,
   last: performance.now(), status: null, sample: 0.1, storage: 1, linkData: null,
+  paint: 0, turnKey: '', turnData: null, turnOf: null,  // number of the last paint; the turn curves of the view
   R: null, shown: 0, counts: [0, 0, 0, 0],  // chunk of the last frame, vehicles in the frame, vehicles by class
+  edits: new Map(), sel: null, testNo: 0,   // link -> edited attributes; the object in the editor; number of the last test
+  od: null, odShow: [false, false], odKey: '', odPts: [], odMax: 1,  // trip ends by link, and their circles at this zoom
+  odPeriod: 0, odPeriods: [], odLab: [[], []], odLabKey: '',  // 0 is the day, then the periods; the labels of the view
 };
 let map, overlay, SRC, TGT, DX, DY, FFT, TT0, QSTEP, QCNT, LCOL, LW, POS, COL, RAD, PICK, KCLASS = [];
 // Turn links of expanded intersections: a curve from SRC to TGT with the control point CX, CY (NaN: a straight link).
 // The curve is drawn with TURN_SEG segments; TLTGT is the target of the straight-link layer, where a turn has length zero.
-const TURN_SEG = 8;
-let CX, CY, TLTGT, TSRC, TTGT, TCOL, TW, TOF, TD, APPR;
+// The curves are drawn only for the view, and only if the view has TURN_MAX segments or less: a city has millions of
+// them, and each one costs time in each frame. If not, a turn is its chord in the straight-link layer (target TLCH).
+// The segments are in the order of the cells of a grid (TG; TCS is the first segment of each cell), thus the segments
+// of one row of cells in the view are one range. VT has the buffers for the segments of the view.
+const TURN_SEG = 8, TURN_MAX = 200000, TURN_CELL = [0.01, 0.0075];  // a cell is approximately 800 m
+let CX, CY, TLTGT, TLCH, TSRC, TTGT, TOF, TD, APPR, TCS, TG = {w: 0}, LPOS, LCOL32, SCOL32;
+const VT = {cap: 0};
 const LABEL_ZOOM = 16.5, LABEL_MAX = 3000;  // node delay labels: from this zoom, at most this number in the view
 // Links with a shape (bend points): the offset polyline SHP from the point SHS (-1: no shape), SHC points, SHCUM length
 // along it; the segments SSRC, STGT of their layer, with the link SOF of each segment.
 let SHS, SHC, SHP, SHCUM, SSRC, STGT, SCOL, SW, SOF;
+// Sites: a node, or an expanded intersection with all its ports. SF, ST: the site at the start and at the end of each
+// link; SX, SY: its position; NODES: the circles of the map; TAP, TEX: approach link and exit link of a turn link.
+let SF, ST, SX, SY, NODES, TAP, TEX;
 
 // --------------------------------------------------------------------- start
 
@@ -102,6 +118,7 @@ async function start() {
   S.interval = run.cfg['controller.writeEventsInterval'];
   S.outline = run.area;  // GeoJSON of the area boundary, or null
   prepareNetwork(net);
+  loadEdits();
   if (S.outline) S.bounds = geoBounds(S.outline) || S.bounds;  // the map opens on the outlined area
 
   let style = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
@@ -114,7 +131,9 @@ async function start() {
   map = new maplibregl.Map({container: 'map', style, bounds: S.bounds,
     fitBoundsOptions: {padding: room ? {top: 30, bottom: 110, left: 315, right: 345} : 60}, attributionControl: {compact: true}});
   map.addControl(new maplibregl.NavigationControl({showCompass: false}), 'bottom-right');
-  overlay = new deck.MapboxOverlay({layers: [], pickingRadius: 6});  // a link is one pixel wide: a click needs a tolerance
+  // a link is one pixel wide: a click needs a tolerance. A pointer move makes deck.gl draw all pickable layers again
+  // to find the object below the pointer; the map shows nothing on hover, thus this pass is off.
+  overlay = new deck.MapboxOverlay({layers: [], pickingRadius: 6, layerFilter: ({renderPass}) => renderPass !== 'picking:hover'});
   map.addControl(overlay);
   map.on('zoom', () => { S.dirty = true; });
   map.on('moveend', () => { S.dirty = true; });  // the node delay labels follow the view
@@ -264,8 +283,41 @@ function prepareNetwork(net) {
     if (!net.pt[i] && !(S.area && net.out[i])) { x0 = Math.min(x0, ax, bx); x1 = Math.max(x1, ax, bx); y0 = Math.min(y0, ay, by); y1 = Math.max(y1, ay, by); }
   }
   S.bounds = [[x0, y0], [x1, y1]];
+  prepareSites(net);
   prepareTurns(net);
   prepareShapes();
+  TLCH = Float64Array.from(TLTGT);
+  for (let i = 0; i < n; i++) if (CX[i] === CX[i]) { TLCH[2 * i] = TGT[2 * i]; TLCH[2 * i + 1] = TGT[2 * i + 1]; }
+  // deck.gl sends an attribute to the GPU again only if its descriptor is a new object: the positions keep theirs
+  LPOS = {src: {value: SRC, size: 2}, tgt: {value: TLTGT, size: 2}, chord: {value: TLCH, size: 2},
+    ssrc: {value: SSRC, size: 2}, stgt: {value: STGT, size: 2}};
+  LCOL32 = new Uint32Array(LCOL.buffer); SCOL32 = new Uint32Array(SCOL.buffer);
+}
+
+// Position of each site: the mean of the link ends at it. Node circles: "main" has the sites with three approach links
+// or more, "all" has each site with an approach link. A link for PT only is not an approach: its ends are stops.
+function prepareSites(net) {
+  const n = S.n, ns = net.sid.length, cnt = new Uint32Array(ns), deg = new Uint16Array(ns);
+  SF = net.sf; ST = net.st;
+  SX = new Float64Array(ns); SY = new Float64Array(ns);
+  for (let i = 0; i < n; i++) {
+    const a = SF[i], b = ST[i];
+    SX[a] += net.x0[i]; SY[a] += net.y0[i]; cnt[a]++;
+    SX[b] += net.x1[i]; SY[b] += net.y1[i]; cnt[b]++;
+    if (a !== b && !net.pt[i]) deg[b]++;
+  }
+  const sets = {main: [], all: []};
+  for (let k = 0; k < ns; k++) {
+    SX[k] /= cnt[k] || 1; SY[k] /= cnt[k] || 1;
+    if (deg[k] >= 1) sets.all.push(k);
+    if (deg[k] >= 3) sets.main.push(k);
+  }
+  NODES = {};
+  for (const [name, list] of Object.entries(sets)) {
+    const pos = new Float64Array(2 * list.length);
+    list.forEach((k, j) => { pos[2 * j] = SX[k]; pos[2 * j + 1] = SY[k]; });
+    NODES[name] = {site: list, data: {length: list.length, attributes: {getPosition: {value: pos, size: 2}}}};
+  }
 }
 
 // Polyline of link i shifted OFFSET_M to the right (a miter at each bend), written to SHP from the point index top.
@@ -361,13 +413,27 @@ function prepareTurns(net) {
   const n = S.n, t = net.turn || {i: [], a: [], b: []}, nt = t.i.length;
   CX = new Float64Array(n).fill(NaN); CY = new Float64Array(n).fill(NaN);
   TD = new Float32Array(n).fill(-1); APPR = new Uint8Array(n);  // node delay of a turn link, s; an approach link
+  TAP = new Int32Array(n).fill(-1); TEX = new Int32Array(n).fill(-1);
   TLTGT = Float64Array.from(TGT);
-  TSRC = new Float64Array(2 * TURN_SEG * nt); TTGT = new Float64Array(2 * TURN_SEG * nt);
-  TCOL = new Uint8Array(4 * TURN_SEG * nt); TW = new Float32Array(TURN_SEG * nt); TOF = new Uint32Array(TURN_SEG * nt);
+  TSRC = new Float64Array(2 * TURN_SEG * nt); TTGT = new Float64Array(2 * TURN_SEG * nt); TOF = new Uint32Array(TURN_SEG * nt);
+  // the grid: a turn is in the cell of the end of its approach link; a counting sort gives its place in the buffers
+  let gx0 = 180, gy0 = 90, gx1 = -180, gy1 = -90;
   for (let k = 0; k < nt; k++) {
-    const l = t.i[k], a = t.a[k], b = t.b[k];
+    const x = TGT[2 * t.a[k]], y = TGT[2 * t.a[k] + 1];
+    gx0 = Math.min(gx0, x); gx1 = Math.max(gx1, x); gy0 = Math.min(gy0, y); gy1 = Math.max(gy1, y);
+  }
+  const [gdx, gdy] = TURN_CELL, gw = nt ? Math.floor((gx1 - gx0) / gdx) + 1 : 0, gh = nt ? Math.floor((gy1 - gy0) / gdy) + 1 : 0;
+  TG = {x0: gx0, y0: gy0, dx: gdx, dy: gdy, w: gw, h: gh};
+  const cellOf = (k) => Math.floor((TGT[2 * t.a[k] + 1] - gy0) / gdy) * gw + Math.floor((TGT[2 * t.a[k]] - gx0) / gdx);
+  TCS = new Uint32Array(gw * gh + 1);
+  for (let k = 0; k < nt; k++) TCS[cellOf(k) + 1] += TURN_SEG;
+  for (let c = 0; c < gw * gh; c++) TCS[c + 1] += TCS[c];
+  const next = TCS.slice(0, gw * gh);
+  for (let k = 0; k < nt; k++) {
+    const l = t.i[k], a = t.a[k], b = t.b[k], at = next[cellOf(k)];
+    next[cellOf(k)] += TURN_SEG;
     if (t.d) TD[l] = t.d[k];
-    APPR[a] = 1;
+    APPR[a] = 1; TAP[l] = a; TEX[l] = b;
     const ax = TGT[2 * a], ay = TGT[2 * a + 1], bx = SRC[2 * b], by = SRC[2 * b + 1];
     const kx = 111320 * Math.cos(ay * Math.PI / 180), ky = 110540;
     const [dax, day] = linkDir(a, true, kx, ky), [dbx, dby] = linkDir(b, false, kx, ky);
@@ -378,7 +444,7 @@ function prepareTurns(net) {
     TLTGT[2 * l] = ax; TLTGT[2 * l + 1] = ay;
     let p = curveAt(l, 0);
     for (let s = 0; s < TURN_SEG; s++) {
-      const q = curveAt(l, (s + 1) / TURN_SEG), j = k * TURN_SEG + s;
+      const q = curveAt(l, (s + 1) / TURN_SEG), j = at + s;
       TSRC[2 * j] = p[0]; TSRC[2 * j + 1] = p[1]; TTGT[2 * j] = q[0]; TTGT[2 * j + 1] = q[1];
       TOF[j] = l;
       p = q;
@@ -448,29 +514,55 @@ function paintLinks() {
         if (rgb === LINK) a = 160;
       }
     }
+    // the object in the editor is white, a link with an edit is yellow: the two are wider than the other links
+    if (S.sel && S.sel.set.has(i)) { rgb = SELECTED; a = 255; w = Math.max(w, 3); }
+    if (S.edits.has(i)) { rgb = EDITED; a = 255; w = Math.max(w, 3); }
     LCOL[4 * i] = rgb[0]; LCOL[4 * i + 1] = rgb[1]; LCOL[4 * i + 2] = rgb[2]; LCOL[4 * i + 3] = a;
     LW[i] = w;
   }
-  S.linkData = {length: n, attributes: {
-    getSourcePosition: {value: SRC, size: 2}, getTargetPosition: {value: TLTGT, size: 2},
-    getColor: {value: LCOL, size: 4, normalized: true}, getWidth: {value: LW, size: 1}}};
-  for (let j = 0; j < TOF.length; j++) {  // each segment of a turn curve has the color and width of its link
-    const l = TOF[j];
-    TCOL.set(LCOL.subarray(4 * l, 4 * l + 4), 4 * j);
-    TW[j] = LW[l];
-  }
-  S.turnData = {length: TOF.length, attributes: {
-    getSourcePosition: {value: TSRC, size: 2}, getTargetPosition: {value: TTGT, size: 2},
-    getColor: {value: TCOL, size: 4, normalized: true}, getWidth: {value: TW, size: 1}}};
+  // new descriptors for the colors and the widths: the GPU gets these again, but not the positions.
+  // linkData has the turns with length zero (their curves are a layer); linkChord has each turn as its chord.
+  const col = {value: LCOL, size: 4, normalized: true}, wid = {value: LW, size: 1};
+  S.linkData = {length: n, attributes: {getSourcePosition: LPOS.src, getTargetPosition: LPOS.tgt, getColor: col, getWidth: wid}};
+  S.linkChord = {length: n, attributes: {getSourcePosition: LPOS.src, getTargetPosition: LPOS.chord, getColor: col, getWidth: wid}};
   for (let j = 0; j < SOF.length; j++) {  // each segment of a link shape has the color and width of its link
-    const l = SOF[j];
-    SCOL.set(LCOL.subarray(4 * l, 4 * l + 4), 4 * j);
-    SW[j] = LW[l];
+    SCOL32[j] = LCOL32[SOF[j]];
+    SW[j] = LW[SOF[j]];
   }
-  S.shapeData = {length: SOF.length, attributes: {
-    getSourcePosition: {value: SSRC, size: 2}, getTargetPosition: {value: STGT, size: 2},
+  S.shapeData = {length: SOF.length, attributes: {getSourcePosition: LPOS.ssrc, getTargetPosition: LPOS.stgt,
     getColor: {value: SCOL, size: 4, normalized: true}, getWidth: {value: SW, size: 1}}};
+  S.paint++;  // the turn curves of the view get their colors from the links again
   S.dirty = true;
+}
+
+// Curve segments of the turn links in the view, with the color and the width of their links. Null: the view has too
+// many segments (or none), and the straight-link layer draws each turn as its chord.
+function viewTurns() {
+  const g = TG, b = map.getBounds(), pad = 0.001;  // a curve can go out of its cell by some tens of meters
+  const x0 = Math.max(0, Math.floor((b.getWest() - pad - g.x0) / g.dx)), x1 = Math.min(g.w - 1, Math.floor((b.getEast() + pad - g.x0) / g.dx));
+  const y0 = Math.max(0, Math.floor((b.getSouth() - pad - g.y0) / g.dy)), y1 = Math.min(g.h - 1, Math.floor((b.getNorth() + pad - g.y0) / g.dy));
+  const key = `${x0},${x1},${y0},${y1},${S.paint}`;
+  if (key === S.turnKey) return S.turnData;
+  S.turnKey = key;
+  let count = 0;
+  if (x0 <= x1) for (let y = y0; y <= y1; y++) count += TCS[y * g.w + x1 + 1] - TCS[y * g.w + x0];
+  if (!count || count > TURN_MAX) return (S.turnData = null);
+  if (count > VT.cap) {
+    VT.cap = Math.min(TURN_MAX, 2 * count);
+    VT.src = new Float64Array(2 * VT.cap); VT.tgt = new Float64Array(2 * VT.cap);
+    VT.col = new Uint32Array(VT.cap); VT.w = new Float32Array(VT.cap); VT.of = new Uint32Array(VT.cap);
+  }
+  let o = 0;
+  for (let y = y0; y <= y1; y++) {
+    const a = TCS[y * g.w + x0], e = TCS[y * g.w + x1 + 1];
+    VT.src.set(TSRC.subarray(2 * a, 2 * e), 2 * o); VT.tgt.set(TTGT.subarray(2 * a, 2 * e), 2 * o);
+    for (let j = a; j < e; j++, o++) { const l = TOF[j]; VT.of[o] = l; VT.col[o] = LCOL32[l]; VT.w[o] = LW[l]; }
+  }
+  S.turnOf = VT.of;
+  return (S.turnData = {length: count, attributes: {
+    getSourcePosition: {value: VT.src.subarray(0, 2 * count), size: 2}, getTargetPosition: {value: VT.tgt.subarray(0, 2 * count), size: 2},
+    getColor: {value: new Uint8Array(VT.col.buffer, 0, 4 * count), size: 4, normalized: true},
+    getWidth: {value: VT.w.subarray(0, count), size: 1}}});
 }
 
 // -------------------------------------------------------------- events source
@@ -478,9 +570,12 @@ function paintLinks() {
 async function selectSource(key) {
   S.src = key; S.meta = null; S.chunks.clear(); S.bins.clear(); S.bin = -1; S.t = 0; S.playing = true;
   S.R = null; S.shown = 0; S.counts = [0, 0, 0, 0];
+  S.od = null; S.odKey = ''; $('odperiod').hidden = true;
   $('src').value = key;
   $('info').innerHTML = '';
   await pollMeta();
+  if (S.odShow.some(Boolean)) loadOd();
+  if (S.sel) runTest();
   const m = S.meta;
   if (m && m.state !== 'building') S.t = Math.min(8 * 3600, m.chunks * m.chunk_s / 2);  // a complete source starts at the morning peak
   syncUi();
@@ -576,9 +671,12 @@ function place(R, t) {
     const q = 1 - rank * QSTEP[l];
     if (f > q) f = q;
     if (f < 0) f = 0;
-    if (CX[l] === CX[l] || SHS[l] >= 0) {  // a turn link: along its curve; a link with a shape: along its polyline
-      const p = SHS[l] >= 0 ? shapeAt(l, f) : curveAt(l, f);
+    if (SHS[l] >= 0) {  // a link with a shape: along its polyline
+      const p = shapeAt(l, f);
       POS[2 * m] = p[0]; POS[2 * m + 1] = p[1];
+    } else if (CX[l] === CX[l]) {  // a turn link: along its curve (as curveAt, without a new array for each vehicle)
+      const g = 1 - f, a = g * g, b = 2 * g * f, c = f * f;
+      POS[2 * m] = a * SRC[2 * l] + b * CX[l] + c * TGT[2 * l]; POS[2 * m + 1] = a * SRC[2 * l + 1] + b * CY[l] + c * TGT[2 * l + 1];
     } else {
       POS[2 * m] = SRC[2 * l] + DX[l] * f; POS[2 * m + 1] = SRC[2 * l + 1] + DY[l] * f;
     }
@@ -601,13 +699,28 @@ function draw() {
     if ((S.playing || S.live) && k + 1 < m.chunks) chunk(k + 1);
     if (S.mode !== 'kind') ensureBin(Math.min(Math.floor(S.t / m.bin_s), m.bins - 1));
   }
-  const shown = S.shown, R = S.R;
+  const shown = S.shown, R = S.R, zoom = map.getZoom();
   const {LineLayer, ScatterplotLayer, GeoJsonLayer} = deck;
+  // a small network shows all its nodes at each zoom; a city shows the intersections first, then all nodes
+  const nodes = zoom >= NODE_ZOOM_ALL || NODES.all.site.length <= 3000 ? NODES.all : zoom >= NODE_ZOOM ? NODES.main : null;
+  const od = S.od && S.odShow.some(Boolean) ? odPoints() : null;
+  const odLab = od ? odLabels() : null, turns = S.net.turn ? viewTurns() : null;
+  const odR = (v) => (v > 0 ? 3 + 22 * Math.sqrt(v / S.odMax) : 0);  // circle radius, pixels
+  const odSize = (k) => (d) => odR(d.v[k]);
+  const odShown = `${S.odKey}|${S.odShow.join()}`;
+  // The number is outside the circle: generation above it, absorption below it. It has a dark outline, because it
+  // is on the map and on the links. The grid of the circles keeps the numbers apart: no collision filter.
+  const odText = (k) => new deck.TextLayer({id: `od-text-${k}`, data: odLab[k], getPosition: (d) => d.p,
+    getText: (d) => num(Math.round(d.v[k])), getColor: [...TRIPS[k].ink, 255], getSize: 12, sizeUnits: 'pixels',
+    fontFamily: 'system-ui, sans-serif', fontWeight: 600, fontSettings: {sdf: true}, outlineWidth: 3, outlineColor: [13, 13, 13, 255],
+    characterSet: '0123456789,',  // only the characters of a number: the font atlas with an outline is slow to make
+    getPixelOffset: (d) => [0, (k ? 1 : -1) * (Math.max(S.odShow[0] ? odR(d.v[0]) : 0, S.odShow[1] ? odR(d.v[1]) : 0) + 9)],
+    updateTriggers: {getText: S.odKey, getPixelOffset: odShown}});
   overlay.setProps({layers: [
-    new LineLayer({id: 'links', data: S.linkData, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
+    new LineLayer({id: 'links', data: turns ? S.linkData : S.linkChord, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
       onClick: (info) => showLink(info.index)}),
-    new LineLayer({id: 'turns', data: S.turnData, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
-      onClick: (info) => showLink(TOF[info.index])}),
+    ...(turns ? [new LineLayer({id: 'turns', data: turns, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
+      onClick: (info) => showLink(S.turnOf[info.index])})] : []),
     new LineLayer({id: 'shapes', data: S.shapeData, widthUnits: 'pixels', widthMinPixels: 0.5, pickable: true,
       onClick: (info) => showLink(SOF[info.index])}),
     ...(map.getZoom() >= LABEL_ZOOM ? [new deck.TextLayer({id: 'delay', data: delayLabels(), getPosition: (d) => d.p,
@@ -624,6 +737,19 @@ function draw() {
       radiusUnits: 'meters', radiusMinPixels: Math.max(1.1, Math.min(2.4, (map.getZoom() - 8.5) * 0.7)),
       radiusMaxPixels: 10, pickable: true,
       onClick: (info) => R && showVehicle(R[4 * PICK[info.index] + 3], R[4 * PICK[info.index] + 2])}),
+    ...(nodes ? [new ScatterplotLayer({id: 'nodes', data: nodes.data, radiusUnits: 'pixels', getRadius: 5,
+      getFillColor: [...INK, 45], stroked: true, getLineColor: [...INK, 215], lineWidthUnits: 'pixels', getLineWidth: 1.5,
+      pickable: true, onClick: (info) => openEditor('node', nodes.site[info.index])})] : []),
+    // trip ends: a disc for generation and a ring for absorption (a shape and a color), with the number of trips
+    ...(od && S.odShow[0] ? [new ScatterplotLayer({id: 'od-0', data: od, getPosition: (d) => d.p, radiusUnits: 'pixels',
+      getRadius: odSize(0), getFillColor: [...TRIPS[0].rgb, 150], stroked: true, lineWidthUnits: 'pixels', getLineWidth: 1,
+      getLineColor: [13, 13, 13, 220], pickable: true, onClick: (info) => showTrips(info.object),
+      updateTriggers: {getRadius: S.odKey}})] : []),
+    ...(od && S.odShow[1] ? [new ScatterplotLayer({id: 'od-1', data: od, getPosition: (d) => d.p, radiusUnits: 'pixels',
+      getRadius: odSize(1), filled: false, stroked: true, lineWidthUnits: 'pixels', getLineWidth: 2.5,
+      getLineColor: [...TRIPS[1].rgb, 255], pickable: true, onClick: (info) => showTrips(info.object),
+      updateTriggers: {getRadius: S.odKey}})] : []),
+    ...(od ? [0, 1].filter((k) => S.odShow[k]).map(odText) : []),
     // the boundary of the simulated area: a white line on a dark casing, above the vehicles
     ...(S.outline ? [
       new GeoJsonLayer({id: 'area-casing', data: S.outline, filled: false, lineWidthUnits: 'pixels',
@@ -675,6 +801,18 @@ function bindUi() {
     paintLinks(); syncUi(); drawLegend();
   };
   $('legend').onchange = (e) => { S.show[+e.target.dataset.c] = e.target.checked; S.dirty = true; };
+  $('od').onchange = (e) => {
+    S.odShow[+e.target.dataset.od] = e.target.checked;
+    if (S.odShow.some(Boolean) && !S.od) loadOd(); else if (!S.odShow.some(Boolean)) $('odnote').textContent = '';
+    S.dirty = true;
+  };
+  $('odperiod').onclick = (e) => {
+    if (!e.target.dataset.p) return;
+    S.odPeriod = +e.target.dataset.p;
+    for (const b of $('odperiod').children) b.setAttribute('aria-pressed', b === e.target);
+    S.dirty = true;
+  };
+  bindEditor();
   document.addEventListener('keydown', (e) => {
     if (e.code === 'Space' && !/SELECT|INPUT|BUTTON/.test(e.target.tagName)) { e.preventDefault(); $('play').click(); }
   });
@@ -698,6 +836,7 @@ function drawLegend() {
     html = FLOW.map((f, i) => `<li>${sw(f.rgb, 1)}${i ? `${num(f.min)}-${num(FLOW[i - 1].min)}` : `${num(f.min)} or more`} veh/h</li>`).join('');
     note = `Flow in one direction. The sample is scaled to the full population (×${num(1 / S.sample, 1)}). PT vehicles are not scaled.`;
   }
+  note += ' Click a link or a node circle (zoom in to see the circles) for its details.';
   if (S.outline) note += ' The white line is the boundary of the simulated area.';
   if (S.area) note += ` The simulated area has ${num(S.area)} links. Outside it, the link capacity is 1,000,000 veh/h or more.`;
   $('legend').innerHTML = html;
@@ -861,14 +1000,22 @@ async function showLink(i) {
     <dt>Free speed</dt><dd>${num(net.fs[i] * 3.6)} km/h</dd>
     <dt>Capacity</dt><dd>${net.out[i] ? 'No limit (outside the simulated area)' : `${num(net.cap[i])} veh/h`}</dd>
     <dt>Lanes</dt><dd>${num(net.lanes[i], 1)}</dd>
+    ${SF[i] === ST[i] ? `<dt>Node</dt><dd><button class="lnk" data-site="${ST[i]}">${esc(net.sid[ST[i]])}</button></dd>`
+      : `<dt>From node</dt><dd><button class="lnk" data-site="${SF[i]}">${esc(net.sid[SF[i]])}</button></dd>
+    <dt>To node</dt><dd><button class="lnk" data-site="${ST[i]}">${esc(net.sid[ST[i]])}</button></dd>`}
     ${turn ? `${TD[i] >= 0 ? `<dt>Node delay</dt><dd>${num(TD[i], 1)} s</dd>` : ''}
     <dt>Time at free speed</dt><dd>${num(TT0[i])} s</dd>
     <dt>Places</dt><dd>${num(places)} of the sample (${num(places / S.sample)} veh)</dd>` : ''}</dl>
     ${turn ? `<p class="note">A vehicle stays on this link for the node delay. While the places are full, the next vehicle to
       this turn waits at the end of the approach link, and the vehicles behind it wait too: an approach link has one queue
       for all its turns.</p>` : ''}
+    ${S.edits.has(i) ? '<p class="note">This link has edits: the editor shows them. The values here are those of the network.</p>' : ''}
+    <div class="btns"><button id="b-edit">Edit and test</button></div>
     ${S.src ? `<h2>Flow, veh/h</h2><div class="chart" id="c-flow"></div>
     <h2>${turn ? 'Time on the link, s' : 'Speed, km/h'}</h2><div class="chart" id="c-speed"></div>` : ''}`;
+  $('b-edit').onclick = () => openEditor('link', i);
+  for (const b of $('info').querySelectorAll('[data-site]')) b.onclick = () => openEditor('node', +b.dataset.site);
+  if (S.sel && !(S.sel.kind === 'link' && S.sel.i === i)) openEditor('link', i);  // an open editor goes to the new link
   if (!S.src) return;
   let d;
   try { d = await api(`/api/link?src=${encodeURIComponent(S.src)}&i=${i}`); } catch (e) { return; }
@@ -889,6 +1036,309 @@ async function showVehicle(v, link) {
     <dt>Type</dt><dd>${esc(MODES[d.mode] || d.mode)}</dd>
     ${d.line ? `<dt>PT line</dt><dd>${esc(d.line)}</dd><dt>PT route</dt><dd>${esc(d.route)}</dd>` : ''}
     <dt>On link</dt><dd>${esc(S.net.ids[link])}</dd></dl>`;
+}
+
+// ------------------------------------------------ editor of a link or a node
+
+// Value of attribute k of link i: its edit, or the value of the network.
+const val = (i, k) => { const e = S.edits.get(i); return e && e[k] !== undefined ? e[k] : S.net[k][i]; };
+const isTurn = (i) => CX[i] === CX[i];
+const linkName = (i) => (TAP[i] >= 0 ? `${S.net.ids[TAP[i]]} → ${S.net.ids[TEX[i]]}` : S.net.ids[i]);
+const storeKey = () => `matsimviz.edits:${RUN}`;
+
+// The edits stay in the browser (localStorage, by link id). The network file of the run does not change.
+function loadEdits() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(storeKey()) || '{}'); } catch (e) { /* no storage: the edits last until the page closes */ }
+  if (!Object.keys(saved).length) return;
+  const index = new Map(S.net.ids.map((id, i) => [id, i]));
+  for (const [id, e] of Object.entries(saved)) if (index.has(id)) S.edits.set(index.get(id), e);
+}
+
+function editsChanged() {
+  try {
+    localStorage.setItem(storeKey(), JSON.stringify(Object.fromEntries([...S.edits].map(([i, e]) => [S.net.ids[i], e]))));
+  } catch (e) { /* no storage */ }
+  $('edcount').textContent = S.edits.size ? `${S.edits.size} ${S.edits.size === 1 ? 'link has' : 'links have'} edits (yellow on the map). `
+    + 'They stay in this browser. The network file of the run does not change.' : 'No edits.';
+  $('edexport').disabled = $('edclear').disabled = !S.edits.size;
+  paintLinks();
+}
+
+// Set attribute k of link i to v; without v, remove the edit of this attribute.
+function setEdit(i, k, v) {
+  const e = S.edits.get(i) || {};
+  if (v === undefined) delete e[k]; else e[k] = v;
+  if (Object.keys(e).length) S.edits.set(i, e); else S.edits.delete(i);
+}
+
+// Time of a vehicle alone on link l, s: QSim keeps it for floor(length / free speed) + 1 seconds. The server gives the
+// floor from the values of the network file (S.net.ft): the rounded values of the page can give 1 s more.
+function freeTime(l) {
+  const e = S.edits.get(l);
+  return (e && (e.fs !== undefined || e.len !== undefined) ? Math.floor(val(l, 'len') / val(l, 'fs')) : S.net.ft[l]) + 1;
+}
+
+// Number that an editor field shows for link l. k: 'cap', 'lanes', 'len', 'kmh' (free speed) or 'time' (time on a turn
+// link, which changes the free speed). net: the value of the network, without the edits.
+function shown(l, k, net) {
+  const at = (a) => (net ? S.net[a][l] : val(l, a));
+  const v = k === 'kmh' ? at('fs') * 3.6 : k === 'time' ? (net ? S.net.ft[l] + 1 : freeTime(l)) : at(k);
+  return +v.toFixed(k === 'lanes' ? 2 : 1);
+}
+
+// The links of the object in the editor: one link, or the approach links, the turn links and the exit links of a node.
+function objectLinks(kind, i) {
+  if (kind === 'link') return {appr: [i], turns: [], exits: []};
+  const appr = [], turns = [], exits = [];
+  for (let l = 0; l < S.n; l++) {
+    if (ST[l] === i) (isTurn(l) ? turns : appr).push(l);
+    else if (SF[l] === i) exits.push(l);
+  }
+  return {appr, turns, exits};
+}
+
+function openEditor(kind, i) {
+  const o = objectLinks(kind, i);
+  S.sel = {kind, i, ...o, set: new Set([...o.appr, ...o.turns])};
+  document.body.classList.add('editing');
+  renderEditor();
+  editsChanged();
+  runTest();
+}
+
+function closeEditor() {
+  S.sel = null;
+  S.testNo++;  // an answer that arrives later has no editor to go to
+  document.body.classList.remove('editing');
+  paintLinks();
+}
+
+// One number field of the editor.
+function field(l, k, name) {
+  const e = S.edits.get(l), changed = e && e[k === 'kmh' || k === 'time' ? 'fs' : k] !== undefined;
+  return `<input type="number" min="0" step="any" data-l="${l}" data-k="${k}" value="${shown(l, k)}"
+    aria-label="${esc(name)}"${changed ? ' class="changed"' : ''}>`;
+}
+
+function renderEditor() {
+  const sel = S.sel, net = S.net;
+  const focus = document.activeElement && document.activeElement.dataset.k
+    ? `input[data-l="${document.activeElement.dataset.l}"][data-k="${document.activeElement.dataset.k}"]` : '';
+  const link = (l, text) => `<button class="lnk" data-link="${l}">${esc(text)}</button>`;
+  let html;
+  if (sel.kind === 'link') {
+    const i = sel.i, lab = (k, name) => `<label>${name}${field(i, k, name)}</label>`;
+    $('edtitle').textContent = `Link ${linkName(i)}`;
+    html = `<div class="form">${lab('kmh', 'Free speed, km/h')}${lab('cap', 'Capacity, veh/h')}${lab('lanes', 'Lanes')}
+      ${lab('len', 'Length, m')}${isTurn(i) ? lab('time', 'Time on the turn, s') : ''}</div>
+      <p class="note">Time at free speed: ${num(freeTime(i))} s.
+      ${isTurn(i) ? 'The time on a turn link is the node delay of this turn. It sets the free speed.' : ''}</p>
+      <div class="btns"><button data-act="test">Test calculation</button><button data-act="reset">Remove the edits of this link</button>
+      <button data-site="${SF[i]}">${SF[i] === ST[i] ? 'Node' : 'Start node'}</button>
+      ${SF[i] === ST[i] ? '' : `<button data-site="${ST[i]}">End node</button>`}</div>`;
+  } else {
+    $('edtitle').textContent = `Node ${net.sid[sel.i]}`;
+    const rows = (list, cols) => list.map((l) => `<tr><td>${link(l, linkName(l))}</td>${cols.map(([k, name]) =>
+      `<td>${field(l, k, `${name}, ${linkName(l)}`)}</td>`).join('')}</tr>`).join('');
+    const A = [['cap', 'Capacity, veh/h'], ['lanes', 'Lanes'], ['kmh', 'Free speed, km/h']];
+    const T = [['cap', 'Capacity, veh/h'], ['time', 'Time, s']];
+    html = `<p class="note">${sel.turns.length ? 'An expanded intersection: each turn is a link with its capacity and its time (the node delay).'
+        : 'A node without turn links: QSim limits each approach link by its flow capacity and by the storage of the next link.'}</p>
+      <h2>Approach links</h2>${sel.appr.length ? `<table class="grid"><tr><th>Link</th>${A.map((c) => `<th>${c[1]}</th>`).join('')}</tr>
+        ${rows(sel.appr, A)}</table>` : '<p class="note">No link ends at this node.</p>'}
+      ${sel.turns.length ? `<h2>Turns</h2><table class="grid"><tr><th>From → to</th>${T.map((c) => `<th>${c[1]}</th>`).join('')}</tr>
+        ${rows(sel.turns, T)}</table>` : ''}
+      ${sel.exits.length ? `<h2>Exit links</h2><p class="note">${sel.exits.map((l) => link(l, net.ids[l])).join(', ')}</p>` : ''}
+      <div class="btns"><button data-act="test">Test calculation</button><button data-act="reset">Remove the edits of this node</button></div>`;
+  }
+  $('edbody').innerHTML = html;
+  if (focus && $('edbody').querySelector(focus)) $('edbody').querySelector(focus).focus();
+}
+
+function bindEditor() {
+  $('edclose').onclick = closeEditor;
+  $('edbody').addEventListener('change', (e) => {
+    const l = +e.target.dataset.l, k = e.target.dataset.k, v = parseFloat(e.target.value);
+    if (!k) return;
+    if (v > 0) {
+      const a = k === 'kmh' || k === 'time' ? 'fs' : k;
+      // the number that the field shows for the network value is not an edit: it removes the edit of the attribute
+      if (+v.toFixed(k === 'lanes' ? 2 : 1) === shown(l, k, true)) setEdit(l, a);
+      else setEdit(l, a, k === 'kmh' ? v / 3.6 : k === 'time' ? val(l, 'len') / (Math.max(1, Math.round(v)) - 0.5) : v);
+    }  // a value that is not more than zero is not an edit: the field shows the last value again
+    renderEditor(); editsChanged(); runTest();
+  });
+  $('edbody').addEventListener('click', (e) => {
+    const d = e.target.dataset;
+    if (d.link) { showLink(+d.link); openEditor('link', +d.link); }
+    else if (d.site) openEditor('node', +d.site);
+    else if (d.act === 'test') runTest();
+    else if (d.act === 'reset') { for (const l of S.sel.set) S.edits.delete(l); renderEditor(); editsChanged(); runTest(); }
+  });
+  $('edclear').onclick = () => { S.edits.clear(); if (S.sel) renderEditor(); editsChanged(); if (S.sel) runTest(); };
+  $('edexport').onclick = () => {
+    // one record for each link: the changed attributes in the units of the MATSim network file, and the values before
+    const names = {fs: 'freespeed', cap: 'capacity', lanes: 'permlanes', len: 'length'};
+    const out = [...S.edits].map(([i, e]) => ({link: S.net.ids[i],
+      ...Object.fromEntries(Object.entries(e).map(([k, v]) => [names[k], +v.toFixed(4)])),
+      before: Object.fromEntries(Object.keys(e).map((k) => [names[k], S.net[k][i]]))}));
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], {type: 'application/json'}));
+    a.download = 'network_edits.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  editsChanged();
+}
+
+// ----------------------------------------------------------- test calculation
+
+// The server sends the vehicles of the run through the object again: with the attributes of the run, and with the edits.
+async function runTest() {
+  const sel = S.sel, box = $('edtest');
+  if (!sel) return;
+  if (!S.src) { box.innerHTML = '<h2>Test calculation</h2><p class="note">A test calculation needs the events of the run.</p>'; return; }
+  const edits = {};
+  for (const l of sel.set) if (S.edits.has(l)) edits[l] = S.edits.get(l);
+  const no = ++S.testNo;
+  box.insertAdjacentHTML('afterbegin', '<p class="note" id="edwait">Test calculation in progress. The first one for an object reads all vehicles of the day.</p>');
+  let d;
+  try {
+    d = await api(`/api/test?src=${encodeURIComponent(S.src)}&kind=${sel.kind}&i=${sel.i}&e=${encodeURIComponent(JSON.stringify(edits))}`);
+  } catch (e) {
+    if (no === S.testNo) box.innerHTML = `<h2>Test calculation</h2><p class="note">The test calculation failed: ${esc(e.message)}</p>`;
+    return;
+  }
+  if (no === S.testNo) renderTest(d);
+}
+
+function renderTest(d) {
+  const box = $('edtest'), f = S.sample, ed = d.edited, hours = d.bin_s / 3600;
+  if (!d.links.some((L) => L.n)) {
+    box.innerHTML = '<h2>Test calculation</h2><p class="note">No vehicle of this events source passes the object.</p>';
+    return;
+  }
+  const mean = (L, k) => (L.n ? L.sum[k] / L.n : L.free[Math.max(0, k - 1)]);
+  // Time that the vehicles lose on the object, veh·h of the full population: run, replay, replay with the edits.
+  // A row is [vehicles, time of the run, time of each replay, time without other vehicles for each replay].
+  const R = ed ? 2 : 1;
+  const lost = (rows, k) => Math.max(0, rows.reduce((s, r) => s + r[1 + k] - r[2 + R + Math.max(0, k - 1)], 0)) / 3600 / f;
+  const total = (rows, k) => rows.reduce((s, r) => s + r[1 + k], 0) / 3600 / f;
+  const ks = [0, 1, 2].slice(0, R + 1), sums = d.links.map((L) => [L.n, ...L.sum, ...L.fsum]);
+  const day = ks.map((k) => lost(sums, k)), all = ks.map((k) => total(sums, k));
+  const three = (v) => `run ${num(v[0], 1)}, replay ${num(v[1], 1)}${ed ? `, edited <b>${num(v[2], 1)}</b>` : ''}`;
+  const gate = [0, 1].slice(0, ed ? 2 : 1).map((r) => d.links.reduce((s, L) => s + L.gate[r], 0) / 3600 / f);
+  const late = d.links.filter((L) => L.n && mean(L, 0) - mean(L, 1) > Math.max(3, 0.3 * mean(L, 1)));
+  const unserved = d.links.reduce((s, L) => s + L.lost[ed ? 1 : 0], 0);
+  const fill = (L, r) => (isTurn(L.i) ? '–' : `${num(100 * Math.min(1, L.maxq[r] / L.room[r]))} %`);
+  box.innerHTML = `<h2>Test calculation</h2>
+    <p class="note">${num(d.vehicles / f)} vehicles in a day pass the object again at their times of the run. "Replay" uses the
+      attributes of the run${ed ? ', "Edited" uses your edits' : ''}. The routes do not change.</p>
+    <table class="grid"><tr><th>Link</th><th>Veh/day</th><th>Run, s</th><th>Replay, s</th>${ed ? '<th>Edited, s</th>' : ''}<th>Fill</th></tr>
+    ${d.links.map((L) => `<tr class="${ed && L.n ? (mean(L, 2) > mean(L, 1) + 0.5 ? 'worse' : mean(L, 2) < mean(L, 1) - 0.5 ? 'better' : '') : ''}">
+      <td>${esc(linkName(L.i))}</td><td>${num(L.n / f)}</td><td>${num(mean(L, 0), 1)}</td><td>${num(mean(L, 1), 1)}</td>
+      ${ed ? `<td class="t">${num(mean(L, 2), 1)}</td>` : ''}<td>${fill(L, 0)}${ed && !isTurn(L.i) ? ` → ${fill(L, 1)}` : ''}</td></tr>`).join('')}</table>
+    <p class="note">Mean time on each link. "Fill" is the largest load of the link as a share of its storage; a turn link
+      has storage for one vehicle only.</p>
+    <dl><dt>Time on the object</dt><dd>${three(all)} veh·h in a day</dd>
+    <dt>Of this, in queues</dt><dd>${three(day)} veh·h</dd>
+    ${gate.some((g) => g >= 0.05) ? `<dt>Wait before the object</dt><dd>replay ${num(gate[0], 1)}${ed ? `, edited <b>${num(gate[1], 1)}</b>` : ''} veh·h: the
+      object was full, and the queue goes to the links before it</dd>` : ''}</dl>
+    ${ed && day[2] + gate[1] > 3 * (day[1] + gate[0]) + 20 ? `<p class="note"><b>With the edits, the object cannot serve the vehicles of the
+      run: the queue grows through the day.</b> In a full run, the drivers change their routes and times, and the queue is shorter.</p>` : ''}
+    ${unserved ? `<p class="note">${num(unserved / f)} vehicle traversals did not end 12 hours after the last arrival.</p>` : ''}
+    ${late.length ? `<p class="note">In the run, the time is longer than in the replay on: ${late.map((L) => esc(linkName(L.i))).join(', ')}.
+      The cause is not in the attributes of the object: a queue from the links after it holds the vehicles.</p>` : ''}
+    <h2>${d.links.length > 1 ? 'Time on the object, veh·h in an hour' : 'Time on the link, s'}</h2><div class="chart" id="c-test"></div>
+    <p class="note">The test shows the effect of the attributes on this object only. The traffic before and after it, and
+      the route choice, need a full run.</p>`;
+  const nb = d.links[0].bins.length, xs = Array.from({length: nb}, (_, b) => hms(b * d.bin_s).slice(0, 5));
+  const names = ['run', 'replay', 'edited'].slice(0, ed ? 3 : 2);
+  const series = names.map((name, k) => ({name, color: SERIES[[3, 0, 1][k]], values: xs.map((_, b) => (d.links.length > 1
+    ? total(d.links.map((L) => L.bins[b]), k) / hours
+    : (d.links[0].bins[b][0] ? d.links[0].bins[b][1 + k] / d.links[0].bins[b][0] : d.links[0].free[Math.max(0, k - 1)])))}));
+  lineChart($('c-test'), xs, series, 1, 'time');
+}
+
+// ------------------------------------------------------------------ trip ends
+
+// Trip ends by link from the server: activities that end on the link (generation) and that start on it (absorption).
+// The first request for an events file starts the count; the page asks again until the count is complete.
+async function loadOd() {
+  const key = S.src, note = $('odnote');
+  if (!key) { note.textContent = 'Trip ends need the events of the run.'; return; }
+  let st;
+  try { st = await api(`/api/od?src=${encodeURIComponent(key)}`); } catch (e) { note.textContent = `No trip ends: ${e.message}`; return; }
+  if (key !== S.src || !S.odShow.some(Boolean)) return;
+  if (st.state === 'building') {
+    note.textContent = `The server counts the trip ends in the events file${st.size ? `: ${num(100 * st.read / st.size)} %` : ''}. This occurs one time.`;
+    setTimeout(loadOd, 1500);
+    return;
+  }
+  if (st.state !== 'done' && st.state !== 'truncated') { note.textContent = st.error || 'No trip ends for this source.'; return; }
+  const raw = new Uint32Array(await api(`/api/oddata?src=${encodeURIComponent(key)}`, true));
+  if (key !== S.src) return;
+  // generation and absorption for the day, then for each period
+  S.od = Array.from({length: raw.length / S.n}, (_, k) => raw.subarray(k * S.n, (k + 1) * S.n));
+  S.odPeriods = ['Day', ...(st.periods || []).map(([a, b]) => `${hms(a).slice(0, 5)}–${hms(b).slice(0, 5)}`)].slice(0, S.od.length / 2);
+  S.odPeriod = Math.min(S.odPeriod, S.odPeriods.length - 1);
+  S.odKey = '';
+  $('odperiod').hidden = false;
+  $('odperiod').innerHTML = S.odPeriods.map((name, k) =>
+    `<button data-p="${k}" aria-pressed="${k === S.odPeriod}">${name}</button>`).join('');
+  note.textContent = `Trips of persons, all modes, scaled to the full population (×${num(1 / S.sample, 1)}). A circle is the sum of `
+    + 'the links around it: zoom in for more detail. Click a circle for its numbers. In the morning, the trips start '
+    + 'where the persons live and end where they work.'
+    + (st.state === 'truncated' ? ' The events file is not complete: the numbers are for the recorded part.' : '');
+  S.dirty = true;
+}
+
+// Circles of the trip ends at this zoom: the links in one square of OD_CELL_PX pixels give one circle at their
+// weighted center. v: generation and absorption of the full population.
+function odPoints() {
+  const z = Math.round(map.getZoom() * 2) / 2, key = `${z}|${S.src}|${S.odPeriod}`;
+  if (key === S.odKey) return S.odPts;
+  const net = S.net, g = S.od[2 * S.odPeriod], a = S.od[2 * S.odPeriod + 1];
+  const cell = 360 / 2 ** z / 512 * OD_CELL_PX, celly = cell * Math.cos((S.bounds[0][1] + S.bounds[1][1]) * Math.PI / 360);
+  const cells = new Map();
+  for (let i = 0; i < S.n; i++) {
+    const w = g[i] + a[i];
+    if (!w) continue;
+    const x = (net.x0[i] + net.x1[i]) / 2, y = (net.y0[i] + net.y1[i]) / 2;
+    const k = Math.floor(x / cell) * 4194304 + Math.floor(y / celly);
+    let c = cells.get(k);
+    if (!c) cells.set(k, c = {x: 0, y: 0, w: 0, g: 0, a: 0, n: 0});
+    c.x += x * w; c.y += y * w; c.w += w; c.g += g[i]; c.a += a[i]; c.n++;
+  }
+  S.odPts = [...cells.values()].map((c) => ({p: [c.x / c.w, c.y / c.w], v: [c.g / S.sample, c.a / S.sample], n: c.n}));
+  S.odMax = 1;
+  for (const d of S.odPts) S.odMax = Math.max(S.odMax, d.v[0], d.v[1]);
+  S.odKey = key;
+  return S.odPts;
+}
+
+// Labels of the trip-end circles: only the circles in the view. A text layer makes the geometry of each label in
+// JavaScript, thus the labels of all circles of a city stop the page for seconds. The list changes only with its key:
+// a new list in each frame makes the layer build its geometry again in each frame.
+function odLabels() {
+  const b = map.getBounds(), key = `${S.odKey}|${b.toArray().flat().map((v) => v.toFixed(3)).join()}`;
+  if (key !== S.odLabKey) {
+    S.odLabKey = key;
+    const seen = S.odPts.filter((d) => b.contains(d.p));
+    S.odLab = [0, 1].map((k) => seen.filter((d) => d.v[k] >= 0.5));
+  }
+  return S.odLab;
+}
+
+function showTrips(d) {
+  const when = S.odPeriod ? `from ${S.odPeriods[S.odPeriod].replace('–', ' to ')}` : 'in a day';
+  $('info').innerHTML = `<h2>Trip ends</h2><dl>
+    <dt>Generation</dt><dd>${num(Math.round(d.v[0]))} trips start here ${when}</dd>
+    <dt>Absorption</dt><dd>${num(Math.round(d.v[1]))} trips end here ${when}</dd>
+    <dt>Links</dt><dd>${num(d.n)} in this circle</dd></dl>
+    <p class="note">A trip starts where an activity ends, and it ends where the next activity starts. The numbers are
+      persons of all modes, scaled to the full population.</p>`;
 }
 
 start().catch((e) => { document.body.className = ''; message('The scenario did not open', e.message, true); });

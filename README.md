@@ -4,6 +4,15 @@ A map in the browser, based on the idea of Simunto Via. It shows vehicle movemen
 events, queues on links, speed and flow per link, and the iteration progress. It reads the
 standard output of a MATSim run. It also works with a run that is still in progress.
 
+[![MATSim Viz: the video, 51 seconds](promo/poster.jpg)](promo/out/matsim-viz-promo-en-720p.mp4)
+
+The video (51 seconds) shows the map, the run progress, the editor with a test calculation, and
+the trip ends. Click the picture to open it:
+[English voice](promo/out/matsim-viz-promo-en-720p.mp4),
+[Russian voice](promo/out/matsim-viz-promo-ru-720p.mp4).
+It uses the open Berlin scenario (1 % sample, CC BY 4.0, VSP group of Technische Universität Berlin)
+and a map of OpenStreetMap contributors and CARTO. The scripts that made it are in `promo/`.
+
 ## Quick start
 
 You need Python 3.9 or later, the package `pyproj`, and a browser with internet access.
@@ -114,11 +123,66 @@ file share one loaded network.
     the sample to the full population with `qsim.flowCapacityFactor`.
 - **Time bar.** Play and pause (Space key), playback speed, timeline. The gray histogram
   shows the number of vehicles on the network during the day.
-- **Click on a link**: length, free speed, capacity, lanes, and the daily profiles of flow
-  and speed. **Click on a vehicle**: ID, vehicle class, PT line and PT route, current link.
+- **Click on a link**: length, free speed, capacity, lanes, its two nodes, and the daily
+  profiles of flow and speed. **Click on a vehicle**: ID, vehicle class, PT line and PT route,
+  current link.
+- **Node circles.** A circle is a node, or an expanded intersection with all its ports. The map
+  shows the intersections from zoom 14 and all nodes from zoom 16. A small network shows all
+  its nodes at each zoom. Click a circle to open the node editor.
+- **"Trip ends"**: where the trips start and where they end. See "Trip ends" below.
 - **"Run progress"** (on the right): the current iteration and phase, the simulation time
   of the mobsim, and the estimated time to the end. It also shows charts of the plan scores,
   the mode shares and the iteration duration. Under each chart, a table shows the same numbers.
+
+## Editor and test calculation
+
+The editor answers the question "what occurs on this link or node if its attributes change?"
+without a new MATSim run.
+
+- **Open the editor.** Click a link and then "Edit and test", or click a node circle. The editor
+  opens on the right.
+- **Link editor**: free speed, capacity, lanes and length. A turn link of an expanded
+  intersection also has "Time on the turn": this is the node delay of the turn, and it sets the
+  free speed of the turn link.
+- **Node editor**: a table of the approach links (capacity, lanes, free speed) and, for an
+  expanded intersection, a table of the turns (capacity, time). A click on a link name opens
+  the editor of that link.
+- **Edits.** The edits stay in the browser, by scenario. The visualizer does not change the
+  network file. A link with an edit is yellow on the map. "Export the edits" writes
+  `network_edits.json`: one record for each link, with the changed attributes in the units of
+  the MATSim network file and the values before the edit.
+- **Test calculation.** When you open the editor or change a value, the server sends the
+  vehicles of the run through the object again, at their recorded entry times. It uses the
+  queue rules of the MATSim QSim: free time, flow capacity, storage capacity, stuck time, the
+  PCE of each vehicle type and `qsim.usingFastCapacityUpdate`. "Replay" uses the attributes of
+  the run. "Edited" uses your edits. The result shows the mean time on each link, the total
+  time on the object, the part of this time in queues, the largest load of each link, and a
+  chart by the time of day.
+- **Limits.** The routes do not change. The traffic before the object does not change. The
+  links after the object give no limit, and transit vehicles do not stop at their stops. Thus
+  the test shows the effect of the attributes on the object itself. If the run has a longer
+  time than the replay on a link, a queue from the links after the object is the cause. For
+  the reaction of the full network, apply the exported edits to the network and do a MATSim
+  run.
+- **Speed.** The first test calculation of an object reads all parsed events of the day. This
+  takes some seconds for a large run. The subsequent ones take less than one second.
+
+## Trip ends
+
+- **What it shows.** "Generation: trips start" and "Absorption: trips end", as circles with
+  the number of trips. A disc is generation, a ring is absorption. One circle is the sum of
+  the links in a square of approximately 90 pixels: zoom in for more detail. The numbers are
+  trips of persons of all modes, scaled to the full population.
+- **Periods.** "Day", "06:00–10:00" and "16:00–20:00". In the day, generation and absorption
+  are almost equal at each location. In the morning, the trips start where the persons live
+  and end where they work.
+- **How the server counts.** An activity that ends on a link starts a trip (`actend`). An
+  activity that starts on a link ends a trip (`actstart`). An activity whose type ends with
+  " interaction" is a stage of a trip and is not a trip end. The first request reads the
+  events file one time (approximately two minutes for a file of 1.3 GB). The result goes to
+  the cache directory as `trip_ends.bin.gz`.
+- **Limit.** A recording of the live module has no activity events. Select an events file as
+  the events source.
 
 ## Live mode
 

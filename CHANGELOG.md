@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- A video of the visualizer (51 seconds, English and Russian voice) is in `promo/out/`, with the
+  scripts that made it: `promo/capture.py` sets each frame of the page (simulation time, camera,
+  pointer, captions), `promo/encode.py` makes the MP4 with the voice lines in Blender.
+- The map is faster on a large network (measured on 390 000 links, 2.2 million curve segments of
+  turns, integrated graphics: from 33 to 67 frames per second). The curves of the turn links are
+  drawn only for the view; from far, a turn is a straight segment. A pointer move does not start
+  a picking pass over all layers. The labels of the trip ends are made only for the view. A new
+  color of the links does not send the positions to the GPU again.
+- Editor of a link and of a node. Click a link and then "Edit and test", or click a node
+  circle. You can change the free speed, the capacity, the lanes and the length of a link, and
+  the capacity and the time of each turn of an expanded intersection. The edits stay in the
+  browser, and "Export the edits" writes them to `network_edits.json`. The network file does
+  not change.
+- Test calculation of the object in the editor. The server sends the vehicles of the run
+  through the link or the node again with the queue rules of the MATSim QSim (flow capacity,
+  storage, stuck time, PCE, `qsim.usingFastCapacityUpdate`), with the attributes of the run and
+  with the edits. The routes do not change, and the links after the object give no limit.
+- Trip ends on the map: circles with the number of trips that start (generation) and that end
+  (absorption), for the day, for 06:00–10:00 and for 16:00–20:00. The server counts them from
+  the activity events one time and keeps the result in the cache.
+- The map shows node circles: the intersections from zoom 14, all nodes from zoom 16.
+- The network data of the page has the site (node or expanded intersection) of each link end
+  and the free time of the QSim for each link.
 - Fix: the page of a run without an events file showed an empty map and gave no reason. The
   page now tells why the run has no events and how to get them.
 - The main menu marks the runs without events. The "With events only" check box hides them.
